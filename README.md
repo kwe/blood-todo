@@ -1,9 +1,10 @@
 # blood-todo
 
-A small todo list written in [Blood](https://github.com/anomalyco/blood), with four ways in that share one data file:
+A small todo list written in [Blood](https://github.com/anomalyco/blood), with five ways in that share one data file:
 
 - **CLI:** `todo add buy milk`, `todo done 1`, `todo list -a`
 - **Full-screen terminal view:** plain `todo` in a terminal (or `todo ui`)
+- **Desktop window:** `todo gui`, on macOS
 - **JSON API:** `todo serve`, on `127.0.0.1:8080`
 - **Web page:** served by `todo serve` at <http://127.0.0.1:8080/>
 
@@ -12,7 +13,7 @@ A small todo list written in [Blood](https://github.com/anomalyco/blood), with f
 
 ## Build
 
-You need Blood 0.0.25 (see its [install instructions](https://github.com/anomalyco/blood#get-started)) and Clang 16 or newer.
+You need Blood 0.0.25 (see its [install instructions](https://github.com/anomalyco/blood#get-started)) and Clang 16 or newer. On macOS the window needs Xcode Command Line Tools 16.3 or newer; for Linux see the [`ui` package requirements](https://github.com/anomalyco/blood/tree/main/pkg/ui#add-it-to-a-project).
 
 ```sh
 blood test                 # run the tests
@@ -33,9 +34,23 @@ bin/todo --help
 | `todo rm <id>...` | Deletes tasks |
 | `todo clear` | Deletes every done task |
 | `todo ui` | Opens the full-screen view |
+| `todo gui` | Opens the desktop window |
 | `todo serve [-p PORT]` | Serves the JSON API and web page (Ctrl-C stops) |
 
 Task ids never change, so deleting a task doesn't renumber the rest.
+
+## Desktop app
+
+`todo gui` opens a window for adding, checking off and deleting tasks. It re-reads the data file every second, so changes made by the CLI, the full-screen view or the server show up while it is open.
+
+To get a double-clickable app:
+
+```sh
+scripts/make-app.sh        # builds build/Todo.app
+open build/Todo.app
+```
+
+The app uses `~/.todos.json`, because apps opened from Finder don't see your shell's `$TODO_FILE`.
 
 ## Full-screen view keys
 
@@ -75,6 +90,7 @@ Tasks are stored as JSON in `$TODO_FILE`, or `~/.todos.json` when that isn't set
 | `store.blood` | Where the file lives, loading and saving |
 | `main.blood` | The command line |
 | `view.blood` | The full-screen view |
+| `gui.blood` | The desktop window |
 | `api.blood` | The JSON API and server |
 | `web.blood` | The web page |
 | `*_tests.blood` | Tests |
