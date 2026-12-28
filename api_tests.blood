@@ -1,0 +1,155 @@
+/// Drives the API in memory: requests go straight to the app with no socket, and the data file
+/// lives in `std.sys.MemFs`.
+namespace todo.api_tests
+
+/// The body of `r` as text.
+priv fn body_of(r: http.Response) -> str {
+    match r.body {
+        http.Body.Text(t) => t.clone(),
+        http.Body.Bytes(b) => std.text.from_utf8_lossy(b),
+        _ => "",
+    }
+}
+
+test "add, get, change and list through the typed client" {
+    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App, http.Call.Loopback } {
+        let api = todo.Todos.Http.Client { base: "http://local" }
+        let milk = api.add(todo.Task.Draft { text: "  buy milk " })?
+        assert milk == todo.Task { id: 1, text: "buy milk" }
+        let _ = api.add(todo.Task.Draft { text: "call mom" })?
+        assert api.get(1)? == milk
+        let done = api.change(1, todo.Task.Change { done: .Some(true) })?
+        assert done.done && done.text == "buy milk"
+        let renamed = api.change(2, todo.Task.Change { text: .Some("call dad") })?
+        assert renamed.text == "call dad" && !renamed.done
+        let all = api.list()?
+        assert all.len() == 2
+        assert all[0].done && all[1].text == "call dad"
+    }
+}
+
+test "the API writes the same file the CLI reads" {
+    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App, http.Call.Loopback } {
+        let api = todo.Todos.Http.Client { base: "http://local" }
+        let _ = api.add(todo.Task.Draft { text: "from the api" })?
+        assert todo.run(todo.Cmd.List { all: true }, "/t.json")? == "  1 [ ] from the api\n\n1 open task, 0 done\n"
+        let _ = todo.run(todo.Cmd.Add { words: ["from", "the", "cli"] }, "/t.json")?
+        assert api.get(2)?.text == "from the cli"
+    }
+}
+
+test "remove and clear-done" {
+    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App, http.Call.Loopback } {
+        let api = todo.Todos.Http.Client { base: "http://local" }
+        let _ = api.add(todo.Task.Draft { text: "a" })?
+        let _ = api.add(todo.Task.Draft { text: "b" })?
+        let _ = api.add(todo.Task.Draft { text: "c" })?
+        api.remove(2)?
+        let _ = api.change(3, todo.Task.Change { done: .Some(true) })?
+        assert api.clear_done()? == todo.Cleared { removed: 1 }
+        assert api.clear_done()? == todo.Cleared { removed: 0 }
+        let left = api.list()?
+        assert left.len() == 1 && left[0].text == "a"
+    }
+}
+
+test "statuses on the wire" {
+    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App } {
+        let empty = http.call(.Get, "/todos")
+        assert empty.status == 200 && body_of(empty) == "[]"
+        let made = http.call(.Post, "/todos", "Content-Type: application/json\r\n", r#"{"text": "walk"}"#)
+        assert made.status == 201
+        assert body_of(made) == r#"{"id":1,"text":"walk","done":false}"#
+        assert http.call(.Get, "/todos/1").status == 200
+        assert http.call(.Get, "/todos/9").status == 404
+        assert http.call(.Patch, "/todos/9", "Content-Type: application/json\r\n", r#"{"done": true}"#).status == 404
+        assert http.call(.Delete, "/todos/9").status == 404
+        assert http.call(.Delete, "/todos/1").status == 204
+        assert http.call(.Get, "/todos/1").status == 404
+        assert http.call(.Get, "/todos/abc").status != 200
+        assert http.call(.Get, "/nowhere").status == 404
+    }
+}
+
+test "bad bodies are refused and change nothing" {
+    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App } {
+        let json = "Content-Type: application/json\r\n"
+        assert http.call(.Post, "/todos", json, r#"{"text": "   "}"#).status == 422
+        assert http.call(.Post, "/todos", json, "not json").status == 422
+        assert http.call(.Post, "/todos", json, r#"{"title": "x"}"#).status == 422
+        assert !std.sys.Fs.exists("/t.json")?
+        assert http.call(.Post, "/todos", json, r#"{"text": "keep"}"#).status == 201
+        let before = std.sys.Fs.read_text("/t.json")?
+        assert http.call(.Patch, "/todos/1", json, r#"{"text": ""}"#).status == 422
+        assert std.sys.Fs.read_text("/t.json")? == before
+    }
+}
+
+test "a corrupt data file is a 500 and is left alone" {
+    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App } {
+        std.sys.write_text("/t.json", "{broken")?
+        assert http.call(.Get, "/todos").status == 500
+        let json = "Content-Type: application/json\r\n"
+        assert http.call(.Post, "/todos", json, r#"{"text": "x"}"#).status == 500
+        assert std.sys.Fs.read_text("/t.json")? == "{broken"
+    }
+}
+
+test "the web page and its script are served with a strict policy" {
+    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App } {
+        let page = http.call(.Get, "/")
+        assert page.status == 200
+        assert page.content_type.starts_with("text/html")
+        assert page.headers.contains("Content-Security-Policy: default-src 'none'; script-src 'self';")
+        assert page.headers.contains("X-Content-Type-Options: nosniff")
+        assert body_of(page).contains(r#"<script src="/app.js"></script>"#)
+        let script = http.call(.Get, "/app.js")
+        assert script.status == 200
+        assert script.content_type.starts_with("text/javascript")
+        let js = body_of(script)
+        assert js.contains("fetch(path, options)")
+        // Task text only ever reaches the page as text, never as markup.
+        assert !js.contains("innerHTML") && !js.contains("outerHTML") && !js.contains("insertAdjacentHTML")
+        assert js.contains("text.textContent = task.text")
+    }
+}
+
+test "only same-origin requests to a loopback name are let through" {
+    assert todo.local_request_ok(.None, .None)
+    assert todo.local_request_ok(.Some("127.0.0.1:8080"), .None)
+    assert todo.local_request_ok(.Some("localhost:8080"), .Some("http://localhost:8080"))
+    assert todo.local_request_ok(.Some("[::1]:8080"), .Some("http://[::1]:8080"))
+    assert todo.local_request_ok(.Some("LOCALHOST"), .None)
+    // Another site's page posting here.
+    assert !todo.local_request_ok(.Some("127.0.0.1:8080"), .Some("https://evil.example"))
+    assert !todo.local_request_ok(.Some("127.0.0.1:8080"), .Some("null"))
+    assert !todo.local_request_ok(.Some("127.0.0.1:8080"), .Some("http://127.0.0.1:9999"))
+    assert !todo.local_request_ok(.None, .Some("https://evil.example"))
+    // DNS rebinding: a foreign name pointed at this machine, same-origin to itself.
+    assert !todo.local_request_ok(.Some("evil.example:8080"), .Some("http://evil.example:8080"))
+    assert !todo.local_request_ok(.Some("evil.example:8080"), .None)
+    assert !todo.local_request_ok(.Some("localhost.evil.example"), .None)
+    assert !todo.local_request_ok(.Some("[::1].evil"), .None)
+}
+
+test "the wrapped app refuses cross-site writes" {
+    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App, todo.Todos.LocalOnly } {
+        let evil = "Host: 127.0.0.1:8080\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\n"
+        assert http.call(.Post, "/todos", evil, r#"{"text": "planted"}"#).status == 403
+        assert http.call(.Post, "/todos/clear-done", evil).status == 403
+        assert http.call(.Get, "/todos", "Host: evil.example:8080\r\n").status == 403
+        assert !std.sys.Fs.exists("/t.json")?
+        let own = "Host: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1:8080\r\nContent-Type: application/json\r\n"
+        assert http.call(.Post, "/todos", own, r#"{"text": "mine"}"#).status == 201
+        assert http.call(.Get, "/", "Host: localhost:8080\r\n").status == 200
+    }
+}
+
+test "a Host must end at its port" {
+    assert todo.local_request_ok(.Some("[::1]"), .None)
+    assert !todo.local_request_ok(.Some("[::1"), .None)
+    assert !todo.local_request_ok(.Some("127.0.0.1:"), .None)
+    assert !todo.local_request_ok(.Some("127.0.0.1:80a"), .None)
+    assert !todo.local_request_ok(.Some("127.0.0.1:8080:1"), .None)
+    assert !todo.local_request_ok(.Some("localhost:1234567"), .None)
+}

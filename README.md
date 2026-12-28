@@ -1,0 +1,80 @@
+# blood-todo
+
+A small todo list written in [Blood](https://github.com/anomalyco/blood), with four ways in that share one data file:
+
+- **CLI:** `todo add buy milk`, `todo done 1`, `todo list -a`
+- **Full-screen terminal view:** plain `todo` in a terminal (or `todo ui`)
+- **JSON API:** `todo serve`, on `127.0.0.1:8080`
+- **Web page:** served by `todo serve` at <http://127.0.0.1:8080/>
+
+> [!WARNING]
+> Blood is pre-alpha, and so is this app. The server has no login: any program on your machine can use it. It only listens on `127.0.0.1` and refuses requests from other websites, but don't expose it to a network without adding authentication and HTTPS in front.
+
+## Build
+
+You need Blood 0.0.25 (see its [install instructions](https://github.com/anomalyco/blood#get-started)) and Clang 16 or newer.
+
+```sh
+blood test                 # run the tests
+blood build -o bin/todo    # build the binary
+bin/todo --help
+```
+
+`blood run -- <args>` runs it from source without building first.
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `todo` | Opens the full-screen view in a terminal; prints the list when piped |
+| `todo add <text>` | Adds a task |
+| `todo list [-a]` | Lists open tasks (`-a` includes done ones) |
+| `todo done <id>...` / `todo undo <id>...` | Marks tasks done or not done |
+| `todo rm <id>...` | Deletes tasks |
+| `todo clear` | Deletes every done task |
+| `todo ui` | Opens the full-screen view |
+| `todo serve [-p PORT]` | Serves the JSON API and web page (Ctrl-C stops) |
+
+Task ids never change, so deleting a task doesn't renumber the rest.
+
+## Full-screen view keys
+
+| Key | Does |
+|---|---|
+| `↑`/`↓`, `j`/`k`, PgUp/PgDn, `g`/`G` | Move (the mouse wheel and clicks work too) |
+| `space`, `Enter`, `x` | Mark done or not done |
+| `a` | Add a task (Enter saves, Esc cancels) |
+| `e` | Edit the selected task |
+| `d`, Delete | Delete; `u` brings it back |
+| `J` / `K` | Move the task down or up |
+| `c` / `h` | Clear done tasks / hide or show them |
+| `q`, Esc, Ctrl-C | Quit |
+
+## API
+
+| Request | Does | Answers |
+|---|---|---|
+| `GET /todos` | Every task | `200` with a JSON array |
+| `POST /todos` `{"text": "..."}` | Adds a task | `201` with the task |
+| `GET /todos/{id}` | One task | `200`, or `404` |
+| `PATCH /todos/{id}` `{"text": "...", "done": true}` | Changes either field | `200` with the task |
+| `DELETE /todos/{id}` | Deletes a task | `204` |
+| `POST /todos/clear-done` | Deletes every done task | `200` `{"removed": N}` |
+
+Empty text or a body that isn't the expected JSON gets `422`; an unreadable data file gets `500` and is left alone.
+
+## Data
+
+Tasks are stored as JSON in `$TODO_FILE`, or `~/.todos.json` when that isn't set. Saves replace the file in one rename, and a file that isn't a valid todo list is reported, never overwritten.
+
+## Layout
+
+| File | Holds |
+|---|---|
+| `list.blood` | Tasks and the operations on them |
+| `store.blood` | Where the file lives, loading and saving |
+| `main.blood` | The command line |
+| `view.blood` | The full-screen view |
+| `api.blood` | The JSON API and server |
+| `web.blood` | The web page |
+| `*_tests.blood` | Tests |

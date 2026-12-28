@@ -1,0 +1,192 @@
+/// The todo list itself: tasks with stable ids, and the edits the CLI makes to them.
+namespace todo
+
+/// One task. `id` never changes, so removing a task does not renumber the others.
+@derive(std.Json, Eq, Show)
+pub struct Task {
+    pub id: u64
+    pub text: str
+    pub done: bool = false
+}
+
+/// Every task, plus the id the next added task gets.
+@derive(std.Json, Eq, Show)
+pub struct List {
+    pub next_id: u64 = 1
+    pub tasks: Vec<Task> = []
+}
+
+/// No task has this id.
+@derive(Copy, Show)
+pub struct NoSuchTask {
+    pub id: u64
+}
+
+/// An empty list.
+pub fn List.new() -> List {
+    List {}
+}
+
+/// Adds a task with `text` and returns its id.
+pub fn List.add(mut l: List, text: str) -> u64 {
+    let id = l.next_id
+    l.tasks.push(Task { id, text: text.clone() })
+    l.next_id += 1
+    id
+}
+
+/// Marks task `id` done (`done: true`) or not done (`done: false`).
+pub fn List.mark(mut l: List, id: u64, done: bool) fails { NoSuchTask } {
+    for t in mut l.tasks {
+        if t.id == id {
+            t.done = done
+            return
+        }
+    }
+    fail NoSuchTask { id }
+}
+
+/// Changes the text of task `id`.
+pub fn List.rename(mut l: List, id: u64, text: str) fails { NoSuchTask } {
+    for t in mut l.tasks {
+        if t.id == id {
+            t.text = text.clone()
+            return
+        }
+    }
+    fail NoSuchTask { id }
+}
+
+/// Removes task `id`.
+pub fn List.remove(mut l: List, id: u64) fails { NoSuchTask } {
+    let before = l.tasks.len()
+    l.tasks.retain { t => t.id != id }
+    if l.tasks.len() == before { fail NoSuchTask { id } }
+}
+
+/// Removes every done task and returns how many it removed.
+pub fn List.clear_done(mut l: List) -> u64 {
+    let before = l.tasks.len()
+    l.tasks.retain { t => !t.done }
+    before - l.tasks.len()
+}
+
+/// How many tasks are not done yet.
+pub fn List.open_count(l: List) -> u64 {
+    let n: u64 = 0
+    for t in l.tasks {
+        if !t.done { n += 1 }
+    }
+    n
+}
+
+/// The list as text, one task per line: `  3 [x] buy milk`. Done tasks are hidden unless `all`.
+pub fn List.render(l: List, all: bool) -> str {
+    let out = ""
+    for t in l.tasks {
+        if t.done && !all { continue }
+        let mark = if t.done { "x" } else { " " }
+        out.push("${pad_id(t.id)} [$mark] ${t.text}\n")
+    }
+    if out.is_empty() {
+        out.push(if l.tasks.is_empty() { "No tasks yet. Add one with: todo add <text>\n" } else { "Nothing left to do.\n" })
+    }
+    let open = l.open_count()
+    let noun = if open == 1 { "task" } else { "tasks" }
+    out.push("\n$open open $noun, ${l.tasks.len() - open} done\n")
+    out
+}
+
+/// `id` right-aligned in three columns.
+priv fn pad_id(id: u64) -> str {
+    let s = "$id"
+    let out = ""
+    for _ in s.len()..3 { out.push(" ") }
+    out.push(s)
+    out
+}
+
+test "add gives each task the next id" {
+    let l = List.new()
+    assert l.add("milk") == 1
+    assert l.add("eggs") == 2
+    assert l.tasks.len() == 2
+    assert l.tasks[1].text == "eggs"
+    assert !l.tasks[1].done
+}
+
+test "mark sets and clears done" {
+    let l = List.new()
+    let id = l.add("milk")
+    l.mark(id, true)?
+    assert l.tasks[0].done
+    l.mark(id, false)?
+    assert !l.tasks[0].done
+}
+
+test "mark and remove fail on an unknown id" {
+    let l = List.new()
+    let _ = l.add("milk")
+    let missing = try { l.mark(9, true)?; 0 } catch { NoSuchTask { id } => id }
+    assert missing == 9
+    let gone = try { l.remove(7)?; 0 } catch { NoSuchTask { id } => id }
+    assert gone == 7
+}
+
+test "remove keeps the other ids" {
+    let l = List.new()
+    let _ = l.add("a")
+    let b = l.add("b")
+    let c = l.add("c")
+    l.remove(b)?
+    assert l.tasks.len() == 2
+    assert l.tasks[1].id == c
+    assert l.add("d") == 4
+}
+
+test "clear_done removes only done tasks" {
+    let l = List.new()
+    let a = l.add("a")
+    let _ = l.add("b")
+    l.mark(a, true)?
+    assert l.clear_done() == 1
+    assert l.tasks.len() == 1
+    assert l.tasks[0].text == "b"
+}
+
+test "render hides done tasks unless all" {
+    let l = List.new()
+    let a = l.add("milk")
+    let _ = l.add("eggs")
+    l.mark(a, true)?
+    assert l.render(false) == "  2 [ ] eggs\n\n1 open task, 1 done\n"
+    assert l.render(true) == "  1 [x] milk\n  2 [ ] eggs\n\n1 open task, 1 done\n"
+}
+
+test "render an empty list" {
+    assert List.new().render(false) == "No tasks yet. Add one with: todo add <text>\n\n0 open tasks, 0 done\n"
+}
+
+test "a list round-trips through JSON" {
+    let l = List.new()
+    let a = l.add("say \"hi\"")
+    let _ = l.add("ünïcode")
+    l.mark(a, true)?
+    let back = std.json.decode<List>(std.json.encode(l))?
+    assert back == l
+}
+
+test "render ids past three digits" {
+    let l = List { next_id: 1000 }
+    let _ = l.add("big")
+    assert l.render(true).starts_with("1000 [ ] big\n")
+}
+
+test "rename changes only the text" {
+    let l = List.new()
+    let id = l.add("milk")
+    l.rename(id, "oat milk")?
+    assert l.tasks[0].text == "oat milk" && l.tasks[0].id == id
+    let missing = try { l.rename(5, "x")?; 0 } catch { NoSuchTask { id } => id }
+    assert missing == 5
+}

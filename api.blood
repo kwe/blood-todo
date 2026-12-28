@@ -1,0 +1,215 @@
+/// `todo serve`: the list as a JSON API, plus the web page in `web.blood` that uses it. `Todos`
+/// declares the routes, `@derive(http.Api)` writes the router and a typed client, and
+/// `Todos.File` answers each call by loading the data file, changing it and saving it, so the
+/// CLI, the full-screen view, the API and the page share one list.
+namespace todo
+
+/// The body of `POST /todos`.
+@derive(std.Json, Eq, Show)
+pub struct Task.Draft {
+    pub text: str
+}
+
+/// The body of `PATCH /todos/{id}`: only the fields it gives change.
+@derive(std.Json, Eq, Show)
+pub struct Task.Change {
+    pub text: Option<str> = .None
+    pub done: Option<bool> = .None
+}
+
+/// The answer to `POST /todos/clear-done`.
+@derive(Copy, std.Json, Eq, Show)
+pub struct Cleared {
+    pub removed: u64
+}
+
+/// A task's text was empty or only spaces.
+@derive(Copy, Show)
+pub struct EmptyText {}
+
+/// The data file exists but is not a todo list, so nothing is read from it or written to it.
+@derive(Copy, Show)
+pub struct BrokenFile {}
+
+impl http.Status for NoSuchTask {
+    fn status(_e: Self) -> u16 { 404 }
+}
+
+impl http.Status for EmptyText {
+    fn status(_e: Self) -> u16 { 422 }
+}
+
+impl http.Status for BrokenFile {
+    fn status(_e: Self) -> u16 { 500 }
+}
+
+/// The todo API. Every route answers JSON; a missing task is 404, empty text is 422, and an
+/// unreadable data file is 500.
+@derive(http.Api)
+@http.Api(description: "A todo list")
+pub service Todos {
+    @http.get(path: "/", description: "The web page")
+    fn page() -> http.Response
+
+    @http.get(path: "/app.js", description: "The web page's script")
+    fn script() -> http.Response
+
+    @http.get(path: "/todos", description: "Every task, in list order")
+    fn list() -> Vec<Task> fails { std.sys.IoError, BrokenFile }
+
+    @http.post(path: "/todos", status: 201, description: "Add a task")
+    @http.body(draft)
+    fn add(draft: Task.Draft) -> Task fails { std.sys.IoError, BrokenFile, EmptyText }
+
+    @http.get(path: "/todos/{id}", description: "One task")
+    fn get(id: u64) -> Task fails { std.sys.IoError, BrokenFile, NoSuchTask }
+
+    @http.patch(path: "/todos/{id}", description: "Change a task's text or done flag")
+    @http.body(change)
+    fn change(id: u64, change: Task.Change) -> Task fails { std.sys.IoError, BrokenFile, NoSuchTask, EmptyText }
+
+    @http.delete(path: "/todos/{id}", status: 204, description: "Delete a task")
+    fn remove(id: u64) -> () fails { std.sys.IoError, BrokenFile, NoSuchTask }
+
+    @http.post(path: "/todos/clear-done", description: "Delete every done task")
+    fn clear_done() -> Cleared fails { std.sys.IoError, BrokenFile }
+}
+
+/// Answers the API from the list stored at `path`, reading it fresh for every request so edits
+/// made with the CLI or the full-screen view show up at once.
+pub layer Todos.File(path: str): Todos needs { std.sys.Fs } {
+    fn page() -> http.Response { web_page() }
+
+    fn script() -> http.Response { web_script() }
+
+    fn list() -> Vec<Task> fails { std.sys.IoError, BrokenFile } {
+        read_list(path)?.tasks
+    }
+
+    fn add(draft: Task.Draft) -> Task fails { std.sys.IoError, BrokenFile, EmptyText } {
+        let text = draft.text.trim()
+        if text.is_empty() { fail EmptyText {} }
+        let l = read_list(path)?
+        let id = l.add(text)
+        save(l, path)?
+        Task { id, text }
+    }
+
+    fn get(id: u64) -> Task fails { std.sys.IoError, BrokenFile, NoSuchTask } {
+        let l = read_list(path)?
+        task_of(l, id)?
+    }
+
+    fn change(id: u64, change: Task.Change) -> Task fails { std.sys.IoError, BrokenFile, NoSuchTask, EmptyText } {
+        let l = read_list(path)?
+        if change.text is .Some(raw) {
+            let text = raw.trim()
+            if text.is_empty() { fail EmptyText {} }
+            l.rename(id, text)?
+        }
+        if change.done is .Some(done) { l.mark(id, done)? }
+        let t = task_of(l, id)?
+        save(l, path)?
+        t
+    }
+
+    fn remove(id: u64) -> () fails { std.sys.IoError, BrokenFile, NoSuchTask } {
+        let l = read_list(path)?
+        l.remove(id)?
+        save(l, path)?
+    }
+
+    fn clear_done() -> Cleared fails { std.sys.IoError, BrokenFile } {
+        let l = read_list(path)?
+        let removed = l.clear_done()
+        if removed > 0 { save(l, path)? }
+        Cleared { removed }
+    }
+}
+
+/// Turns away requests a web page on another site could make: the `Host` must name this machine
+/// (`127.0.0.1`, `localhost` or `[::1]`, which also stops DNS rebinding), and an `Origin`, which
+/// browsers send on cross-site requests, must be this server. Requests without those headers,
+/// such as `curl`'s, are let through. Wraps the derived app.
+pub layer Todos.LocalOnly: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !local_request_ok(req.header("Host"), req.header("Origin")) {
+            return http.Response.text(403, "todo serve only answers pages it served itself\n")
+        }
+        http.App.handle(mut req)
+    }
+}
+
+/// Whether a request with these `Host` and `Origin` headers may reach the list (see
+/// `Todos.LocalOnly`).
+pub fn local_request_ok(host: Option<str>, origin: Option<str>) -> bool {
+    let .Some(h) = host else { return origin is .None }
+    let cut = if h.starts_with("[") { (h.find("]") ?? h.len()) + 1 } else { h.find(":") ?? h.len() }
+    if cut > h.len() { return false }
+    let name = h[0..cut].clone()
+    if !(name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost") || name == "[::1]") { return false }
+    if !is_port_suffix(h[cut..].clone()) { return false }
+    match origin {
+        .None => true,
+        .Some(o) => o == "http://$h",
+    }
+}
+
+/// Whether `rest`, what follows a `Host`'s name, is empty or `:` and one to five digits.
+priv fn is_port_suffix(rest: str) -> bool {
+    if rest.is_empty() { return true }
+    if rest.len() < 2 || rest.len() > 6 || rest.byte(0) != ':' { return false }
+    for i in 1..rest.len() {
+        let c = rest.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// The list at `path`; a file that is not a todo list fails `BrokenFile` rather than reading
+/// as empty, so the API never overwrites it.
+priv fn read_list(path: str) -> List needs { std.sys.Fs } fails { std.sys.IoError, BrokenFile } {
+    try { load(path)? } catch {
+        std.json.Bad { .. } => fail BrokenFile {},
+        std.Malformed { .. } => fail BrokenFile {},
+        _ => ?,
+    }
+}
+
+/// A copy of task `id`.
+priv fn task_of(l: List, id: u64) -> Task fails { NoSuchTask } {
+    for t in l.tasks {
+        if t.id == id { return t.clone() }
+    }
+    fail NoSuchTask { id }
+}
+
+/// Serves the API for the list at `path` on `127.0.0.1:port` until Ctrl-C or SIGTERM; exits 1
+/// if the file cannot be read or the port cannot be opened.
+pub fn serve_api(path: str, port: u16) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    let .Some(_) = open_list(path) else { return 1 }
+    try {
+        let listener = http.listen(port)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        std.sys.Stdio.eprintln("todo: serving $path at http://127.0.0.1:$port/ (Ctrl-C stops)")
+        provide { Todos.File(path), Todos.Http.App, Todos.LocalOnly } {
+            http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path: failed } => {
+            std.sys.Stdio.eprintln("todo serve: $failed: ${kind.message()}")
+            1
+        }
+        _ => {
+            std.sys.Stdio.eprintln("todo serve: two routes clash (a bug in todo)")
+            1
+        }
+    }
+}

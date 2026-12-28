@@ -1,0 +1,268 @@
+/// The web page `todo serve` answers at `/`: one HTML file and one script, both static, that call
+/// the JSON API from the same origin. The script builds every task row with `textContent`, so a
+/// task's text is never parsed as HTML, and the page's Content-Security-Policy lets only
+/// `/app.js` run.
+namespace todo
+
+/// Headers every page response carries: no framing, no sniffing, no caching of stale copies.
+priv fn web_reply(move body: str, content_type: str) -> http.Response {
+    http.Response.text(200, body)
+        .with_header("Content-Type", content_type)
+        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cache-Control", "no-store")
+}
+
+/// `GET /`: the page.
+pub fn web_page() -> http.Response { web_reply(PAGE_HTML.clone(), "text/html; charset=utf-8") }
+
+/// `GET /app.js`: the page's script.
+pub fn web_script() -> http.Response { web_reply(PAGE_JS.clone(), "text/javascript; charset=utf-8") }
+
+priv const PAGE_HTML: str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>todo</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9; --card: #ffffff; --text: #1f2937; --quiet: #6b7280; --faint: #9ca3af;
+    --line: #e5e7eb; --accent: #2563eb; --ok: #059669; --danger: #dc2626; --hover: #f3f4f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115; --card: #171a21; --text: #e5e7eb; --quiet: #9ca3af; --faint: #6b7280;
+      --line: #262b36; --accent: #60a5fa; --ok: #34d399; --danger: #f87171; --hover: #1f2430;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 36rem; margin: 3rem auto; padding: 0 1rem; }
+  header { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 1rem; }
+  h1 { margin: 0; font-size: 1.6rem; color: var(--accent); letter-spacing: -0.02em; }
+  #counts { color: var(--quiet); font-size: 0.9rem; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  form { display: flex; gap: 0.5rem; padding: 0.75rem; border-bottom: 1px solid var(--line); }
+  input[type=text] {
+    flex: 1; min-width: 0; font: inherit; color: inherit; background: transparent;
+    border: 1px solid var(--line); border-radius: 8px; padding: 0.5rem 0.7rem;
+  }
+  input[type=text]:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+  button {
+    font: inherit; border-radius: 8px; border: 1px solid var(--line); background: transparent;
+    color: inherit; padding: 0.45rem 0.8rem; cursor: pointer;
+  }
+  button:hover { background: var(--hover); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { filter: brightness(1.08); }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { display: flex; align-items: center; gap: 0.7rem; padding: 0.55rem 0.75rem; border-bottom: 1px solid var(--line); }
+  li:last-child { border-bottom: 0; }
+  li:hover { background: var(--hover); }
+  li input[type=checkbox] { width: 1.1rem; height: 1.1rem; accent-color: var(--ok); flex: none; cursor: pointer; }
+  li .text { flex: 1; min-width: 0; overflow-wrap: anywhere; cursor: text; }
+  li.done .text { color: var(--faint); text-decoration: line-through; }
+  li .del { border: 0; color: var(--faint); padding: 0.2rem 0.5rem; }
+  @media (hover: hover) {
+    li .del { visibility: hidden; }
+    li:hover .del, li .del:focus { visibility: visible; }
+  }
+  li .del:hover { color: var(--danger); background: transparent; }
+  .empty { padding: 1.5rem 0.75rem; color: var(--quiet); text-align: center; }
+  footer { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; padding: 0.6rem 0.75rem; border-top: 1px solid var(--line); color: var(--quiet); font-size: 0.9rem; }
+  footer button { font-size: 0.85rem; padding: 0.3rem 0.65rem; }
+  #error { display: none; margin-top: 1rem; padding: 0.6rem 0.8rem; border-radius: 8px; color: var(--danger); border: 1px solid var(--danger); }
+  #error.show { display: block; }
+  .hint { margin-top: 0.8rem; color: var(--faint); font-size: 0.8rem; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>todo</h1>
+    <span id="counts"></span>
+  </header>
+  <div class="card">
+    <form id="add" autocomplete="off">
+      <input id="new" type="text" placeholder="What needs doing?" maxlength="500" aria-label="New task" autofocus>
+      <button class="primary" type="submit">Add</button>
+    </form>
+    <ul id="list"></ul>
+    <footer>
+      <button id="hide" type="button">Hide done</button>
+      <button id="clear" type="button">Clear done</button>
+    </footer>
+  </div>
+  <div id="error" role="alert"></div>
+  <p class="hint">Double-click a task to edit it. Changes from the todo CLI show up here too.</p>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
+"##
+
+priv const PAGE_JS: str = r##"'use strict';
+(() => {
+  const list = document.getElementById('list');
+  const input = document.getElementById('new');
+  const counts = document.getElementById('counts');
+  const errorBox = document.getElementById('error');
+  const hideButton = document.getElementById('hide');
+  const clearButton = document.getElementById('clear');
+  let tasks = [];
+  let hideDone = localStorage.getItem('todo.hideDone') === '1';
+  let editing = null;
+
+  const reasons = {
+    404: 'That task no longer exists.',
+    422: 'A task needs some text.',
+    500: 'The server could not read or save the todo file.',
+  };
+
+  function showError(text) {
+    errorBox.textContent = text;
+    errorBox.classList.toggle('show', Boolean(text));
+  }
+
+  async function call(method, path, body) {
+    const options = { method, headers: {} };
+    if (body !== undefined) {
+      options.headers['Content-Type'] = 'application/json';
+      options.body = JSON.stringify(body);
+    }
+    let response;
+    try {
+      response = await fetch(path, options);
+    } catch (_) {
+      throw new Error('Cannot reach the server. Is todo serve still running?');
+    }
+    if (!response.ok) {
+      throw new Error(reasons[response.status] || ('The server answered ' + response.status + '.'));
+    }
+    return response.status === 204 ? null : response.json();
+  }
+
+  async function act(work) {
+    try {
+      await work();
+      showError('');
+    } catch (e) {
+      showError(e.message);
+    }
+    await refresh();
+  }
+
+  async function refresh() {
+    if (editing !== null) return;
+    try {
+      tasks = await call('GET', '/todos');
+      showError('');
+    } catch (e) {
+      showError(e.message);
+    }
+    render();
+  }
+
+  function render() {
+    const open = tasks.filter((t) => !t.done).length;
+    const done = tasks.length - open;
+    counts.textContent = open + ' open \u00b7 ' + done + ' done';
+    hideButton.textContent = hideDone ? 'Show done' : 'Hide done';
+    clearButton.disabled = done === 0;
+    list.replaceChildren();
+    const shown = tasks.filter((t) => !(hideDone && t.done));
+    if (shown.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'empty';
+      empty.textContent = tasks.length === 0 ? 'Nothing here yet. Add a task above.' : 'All done!';
+      list.append(empty);
+      return;
+    }
+    for (const task of shown) list.append(row(task));
+  }
+
+  function row(task) {
+    const item = document.createElement('li');
+    if (task.done) item.className = 'done';
+
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = task.done;
+    box.setAttribute('aria-label', 'Done');
+    box.addEventListener('change', () => act(() => call('PATCH', '/todos/' + task.id, { done: box.checked })));
+
+    const text = document.createElement('span');
+    text.className = 'text';
+    text.textContent = task.text;
+    text.title = 'Double-click to edit';
+    text.addEventListener('dblclick', () => edit(item, text, task));
+
+    const del = document.createElement('button');
+    del.className = 'del';
+    del.type = 'button';
+    del.textContent = '\u2715';
+    del.setAttribute('aria-label', 'Delete');
+    del.addEventListener('click', () => act(() => call('DELETE', '/todos/' + task.id)));
+
+    item.append(box, text, del);
+    return item;
+  }
+
+  function edit(item, text, task) {
+    editing = task.id;
+    const field = document.createElement('input');
+    field.type = 'text';
+    field.value = task.text;
+    field.maxLength = 500;
+    field.setAttribute('aria-label', 'Edit task');
+    let finished = false;
+    const finish = (save) => {
+      if (finished) return;
+      finished = true;
+      editing = null;
+      const value = field.value.trim();
+      if (save && value && value !== task.text) {
+        act(() => call('PATCH', '/todos/' + task.id, { text: value }));
+      } else {
+        refresh();
+      }
+    };
+    field.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') finish(true);
+      if (e.key === 'Escape') finish(false);
+    });
+    field.addEventListener('blur', () => finish(true));
+    item.replaceChild(field, text);
+    field.focus();
+    field.select();
+  }
+
+  document.getElementById('add').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const value = input.value.trim();
+    if (!value) { input.value = ''; input.focus(); return; }
+    input.value = '';
+    act(() => call('POST', '/todos', { text: value }));
+  });
+
+  hideButton.addEventListener('click', () => {
+    hideDone = !hideDone;
+    localStorage.setItem('todo.hideDone', hideDone ? '1' : '0');
+    render();
+  });
+
+  clearButton.addEventListener('click', () => act(() => call('POST', '/todos/clear-done')));
+
+  // Pick up edits made with the CLI or the full-screen view.
+  window.addEventListener('focus', refresh);
+  setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+  refresh();
+})();
+"##

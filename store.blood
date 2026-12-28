@@ -1,0 +1,82 @@
+/// Where the list lives on disk, and reading and writing it there.
+namespace todo
+
+/// The data file: `$TODO_FILE` if set, else `~/.todos.json`, else `todos.json` here.
+pub fn data_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TODO_FILE") is .Some(p) && !p.is_empty() { return p }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return std.path.join(home, ".todos.json")
+    }
+    "todos.json"
+}
+
+/// The list stored at `path`. A missing file is an empty list; an unreadable or corrupt
+/// file fails, so a later save never overwrites it with an empty list.
+pub fn load(path: str) -> List needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(path)? { return List.new() }
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<List>(text)?
+}
+
+/// Writes `l` to `path`, replacing the old file in one rename.
+pub fn save(l: List, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode_pretty(l)
+    text.push("\n")
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+test "data_path prefers TODO_FILE, then HOME" {
+    provide { std.sys.Env.Test } {
+        assert data_path() == "todos.json"
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        assert data_path() == "/home/ana/.todos.json"
+        std.sys.Env.Test.set("TODO_FILE", "/tmp/t.json")
+        assert data_path() == "/tmp/t.json"
+    }
+}
+
+test "a missing file loads as an empty list" {
+    provide { std.sys.MemFs } {
+        assert load("/todos.json")? == List.new()
+    }
+}
+
+test "save then load gives the same list" {
+    provide { std.sys.MemFs } {
+        let l = List.new()
+        let a = l.add("milk")
+        let _ = l.add("eggs")
+        l.mark(a, true)?
+        save(l, "/todos.json")?
+        assert load("/todos.json")? == l
+    }
+}
+
+test "a corrupt file fails instead of loading empty" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/todos.json", "not json")?
+        let refused = try { let _ = load("/todos.json")?; false } catch { std.json.Bad { .. } => true, _ => ? }
+        assert refused
+        assert std.sys.Fs.read_text("/todos.json")? == "not json"
+    }
+}
+
+/// The list at `path`, or `.None` after telling the user on stderr why it could not be read.
+pub fn open_list(path: str) -> Option<List> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        .Some(load(path)?)
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            std.sys.Stdio.eprintln("todo: $path is not a todo file (at byte $at, expected $expected); fix or move it")
+            .None
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("todo: $path is not valid UTF-8; fix or move it")
+            .None
+        }
+        std.sys.IoError { kind, path: failed } => {
+            std.sys.Stdio.eprintln("todo: $failed: ${kind.message()}")
+            .None
+        }
+    }
+}

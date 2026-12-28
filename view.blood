@@ -1,0 +1,419 @@
+/// `todo ui`: the full-screen list. `App` holds the state, `App.on_event` turns one terminal
+/// event into a `Step`, and `App.draw` describes the screen; both are pure, so the tests drive
+/// them headless. `run_ui` is the thin loop over `tui.run` that saves after every change.
+namespace todo
+
+/// What the bottom line is doing.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Browse,
+    /// Typing a new task.
+    Adding,
+    /// Typing new text for task `id`.
+    Editing { id: u64 },
+}
+
+/// What the loop does after an event.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Stay,
+    /// The list changed: write it to disk.
+    Save,
+    Quit,
+}
+
+/// The view sends no messages of its own: every key and click comes through `App.on_event`.
+@derive(Copy)
+pub enum Msg {
+    Nothing,
+}
+
+/// A deleted task and where it stood, kept so `u` can put it back.
+pub struct Removed {
+    pub at: u64
+    pub task: Task
+}
+
+/// Rows above the list: the title and a rule.
+pub const LIST_TOP: u64 = 2
+/// Rows below the list: a rule and the footer.
+priv const FOOTER_ROWS: u64 = 2
+
+pub struct App {
+    pub list: List
+    pub path: str
+    /// Index into `visible()` of the selected row.
+    pub cursor: u64 = 0
+    /// The first visible row on screen.
+    pub scroll: u64 = 0
+    /// How many list rows fit, from the last frame.
+    pub page: u64 = 10
+    pub hide_done: bool = false
+    pub mode: Mode = .Browse
+    pub input: tui.TextInputState
+    pub status: str = ""
+    pub status_error: bool = false
+    pub undo: Option<Removed> = .None
+}
+
+/// A view of `list`, which is stored at `path`.
+pub fn App.new(move list: List, path: str) -> App {
+    App { list, path: path.clone(), input: tui.TextInputState.single_line() }
+}
+
+/// Indexes into `a.list.tasks` of the rows on screen, in order.
+pub fn App.visible(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.list.tasks.len() {
+        if !(a.hide_done && a.list.tasks[i].done) { out.push(i) }
+    }
+    out
+}
+
+/// The index into `a.list.tasks` of the selected task.
+pub fn App.selected(a: App) -> Option<u64> {
+    let rows = a.visible()
+    if a.cursor < rows.len() { .Some(rows[a.cursor]) } else { .None }
+}
+
+/// Keeps the cursor on a row and the row on screen.
+priv fn settle(mut a: App) {
+    let n = a.visible().len()
+    if n == 0 { a.cursor = 0 } else if a.cursor >= n { a.cursor = n - 1 }
+    let page = if a.page == 0 { 1 } else { a.page }
+    if a.cursor < a.scroll { a.scroll = a.cursor }
+    if a.cursor >= a.scroll + page { a.scroll = a.cursor + 1 - page }
+    if n <= page { a.scroll = 0 } else if a.scroll > n - page { a.scroll = n - page }
+}
+
+/// Moves the cursor by `delta` rows, stopping at either end.
+priv fn move_by(mut a: App, delta: i64) {
+    let n = a.visible().len()
+    if n == 0 { return }
+    let at = a.cursor.to_i64() + delta
+    a.cursor = if at < 0 { 0 } else if at.to_u64() >= n { n - 1 } else { at.to_u64() }
+    settle(mut a)
+}
+
+/// Puts the cursor on the task at index `i` of `a.list.tasks`, if it is on screen.
+priv fn select_task(mut a: App, i: u64) {
+    let rows = a.visible()
+    for k in 0..rows.len() {
+        if rows[k] == i { a.cursor = k }
+    }
+    settle(mut a)
+}
+
+priv fn say(mut a: App, text: str) {
+    a.status = text.clone()
+    a.status_error = false
+}
+
+priv fn complain(mut a: App, text: str) {
+    a.status = text.clone()
+    a.status_error = true
+}
+
+/// Shortens `s` to at most `max` bytes for the status line, cutting on a character boundary.
+priv fn short(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = s.floor_char_boundary(max)
+    "${s[0..cut]}…"
+}
+
+/// One event's effect. Keys: arrows or `j`/`k` move, `space`/`enter`/`x` toggles done, `a` adds,
+/// `e` edits, `d` deletes and `u` brings the last deletion back, `J`/`K` move the task down or up,
+/// `c` clears done tasks, `h` hides them, `q` or `Esc` quits. The wheel scrolls and a click
+/// selects. While typing, `Enter` saves and `Esc` cancels. `raw` holds the bytes a paste points into.
+pub fn App.on_event(mut a: App, ev: terminal.Event, raw: [u8]) -> Step {
+    if ev is terminal.Event.Mouse { kind, button, row, .. } {
+        if kind == terminal.MOUSE_SCROLL_UP { move_by(mut a, -3i64) }
+        else if kind == terminal.MOUSE_SCROLL_DOWN { move_by(mut a, 3i64) }
+        else if kind == terminal.MOUSE_PRESS && button == 0 && a.mode is .Browse && row.to_u64() >= LIST_TOP {
+            let k = a.scroll + row.to_u64() - LIST_TOP
+            if row.to_u64() < LIST_TOP + a.page && k < a.visible().len() {
+                a.cursor = k
+                settle(mut a)
+            }
+        }
+        return .Stay
+    }
+    if ev is terminal.Event.Paste { span } {
+        if a.mode is .Browse { return .Stay }
+        let end = span.off.to_u64() + span.len.to_u64()
+        if end <= raw.len() {
+            let text = std.text.from_utf8_lossy(raw[span.off.to_u64()..end])
+            let _ = a.input.paste(text.replace("\r", " ").replace("\n", " ").replace("\t", " "))
+        }
+        return .Stay
+    }
+    let terminal.Event.Key { code, mods, kind, .. } = ev else { return .Stay }
+    if kind == terminal.KEY_RELEASE { return .Stay }
+    if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 3) { return .Quit }
+    match a.mode {
+        .Browse => browse_key(mut a, ev, code, mods),
+        .Adding => typing_key(mut a, code, mods, .None),
+        .Editing { id } => typing_key(mut a, code, mods, .Some(id)),
+    }
+}
+
+priv fn browse_key(mut a: App, ev: terminal.Event, code: u32, mods: u8) -> Step {
+    // A chord with Ctrl, Alt or Super is no command here.
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return .Stay }
+    let page = (if a.page == 0 { 1 } else { a.page }).to_i64()
+    if code == terminal.KEY_ESCAPE {
+        if !a.status.is_empty() { a.status = ""; return .Stay }
+        return .Quit
+    }
+    a.status = ""
+    if ev.types('q') { return .Quit }
+    if code == terminal.KEY_UP || ev.types('k') { move_by(mut a, -1i64); return .Stay }
+    if code == terminal.KEY_DOWN || ev.types('j') { move_by(mut a, 1i64); return .Stay }
+    if code == terminal.KEY_PAGE_UP { move_by(mut a, -page); return .Stay }
+    if code == terminal.KEY_PAGE_DOWN { move_by(mut a, page); return .Stay }
+    if code == terminal.KEY_HOME || ev.types('g') { a.cursor = 0; settle(mut a); return .Stay }
+    if code == terminal.KEY_END || ev.types('G') { move_by(mut a, a.visible().len().to_i64()); return .Stay }
+    if ev.types('a') || ev.types('n') || ev.types('o') {
+        a.input.clear()
+        a.mode = .Adding
+        return .Stay
+    }
+    if ev.types('h') {
+        let keep = a.selected()
+        a.hide_done = !a.hide_done
+        if keep is .Some(i) { select_task(mut a, i) } else { settle(mut a) }
+        say(mut a, if a.hide_done { "Hiding done tasks (h shows them)" } else { "Showing done tasks" })
+        return .Stay
+    }
+    if ev.types('u') { return undo_delete(mut a) }
+    if ev.types('c') {
+        let n = a.list.clear_done()
+        settle(mut a)
+        if n == 0 { say(mut a, "No done tasks to clear"); return .Stay }
+        a.undo = .None
+        say(mut a, if n == 1 { "Cleared 1 done task" } else { "Cleared $n done tasks" })
+        return .Save
+    }
+    // Everything below acts on the selected task.
+    let .Some(i) = a.selected() else { return .Stay }
+    if code == terminal.KEY_ENTER || ev.types(' ') || ev.types('x') {
+        a.list.tasks[i].done = !a.list.tasks[i].done
+        settle(mut a)
+        return .Save
+    }
+    if ev.types('e') {
+        a.input.set_text(a.list.tasks[i].text.clone())
+        a.mode = .Editing { id: a.list.tasks[i].id }
+        return .Stay
+    }
+    if ev.types('d') || code == terminal.KEY_DELETE || code == terminal.KEY_BACKSPACE {
+        let task = a.list.tasks.remove(i) ?? Task { id: 0, text: "" }
+        say(mut a, "Deleted “${short(task.text, 40)}” · u brings it back")
+        a.undo = .Some(Removed { at: i, task })
+        settle(mut a)
+        return .Save
+    }
+    if ev.types('K') || ev.types('J') {
+        let rows = a.visible()
+        let up = ev.types('K')
+        if up && a.cursor == 0 { return .Stay }
+        if !up && a.cursor + 1 >= rows.len() { return .Stay }
+        let other = if up { rows[a.cursor - 1] } else { rows[a.cursor + 1] }
+        a.list.tasks.swap(i, other)
+        select_task(mut a, other)
+        return .Save
+    }
+    .Stay
+}
+
+/// Puts the last deleted task back where it was.
+priv fn undo_delete(mut a: App) -> Step {
+    let .Some(r) = std.mem.take(mut a.undo) else {
+        say(mut a, "Nothing to bring back")
+        return .Stay
+    }
+    let at = if r.at > a.list.tasks.len() { a.list.tasks.len() } else { r.at }
+    let text = short(r.task.text, 40)
+    if at == a.list.tasks.len() {
+        a.list.tasks.push(r.task)
+    } else {
+        try { a.list.tasks.insert(at, r.task)? } catch { NotFound { .. } => { complain(mut a, "Could not bring it back"); return .Stay } }
+    }
+    select_task(mut a, at)
+    say(mut a, "Brought back “$text”")
+    .Save
+}
+
+/// A key while typing a new task (`editing` is `.None`) or new text for task `editing`.
+priv fn typing_key(mut a: App, code: u32, mods: u8, editing: Option<u64>) -> Step {
+    match a.input.handle_key(tui.KeyEvent { code, mods }) {
+        .Cancel => {
+            a.mode = .Browse
+            .Stay
+        }
+        .Submit => {
+            let text = a.input.text().trim()
+            a.mode = .Browse
+            a.input.clear()
+            if text.is_empty() {
+                say(mut a, "Nothing saved: the text was empty")
+                return .Stay
+            }
+            match editing {
+                .None => {
+                    let _ = a.list.add(text)
+                    select_task(mut a, a.list.tasks.len() - 1)
+                    say(mut a, "Added “${short(text, 40)}”")
+                }
+                .Some(id) => {
+                    try {
+                        a.list.rename(id, text)?
+                        say(mut a, "Saved “${short(text, 40)}”")
+                    } catch {
+                        NoSuchTask { .. } => {
+                            complain(mut a, "That task is gone; nothing saved")
+                            return .Stay
+                        }
+                    }
+                }
+            }
+            .Save
+        }
+        _ => .Stay,
+    }
+}
+
+/// Describes the screen: a title with counts, the rows, and a footer that shows the text being
+/// typed, the last message, or the keys.
+pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
+    let th = v.theme()
+    let h = v.height().to_u64()
+    a.page = if h > LIST_TOP + FOOTER_ROWS { h - LIST_TOP - FOOTER_ROWS } else { 1 }
+    settle(mut a)
+    let rows = a.visible()
+    let open = a.list.open_count()
+    let done = a.list.tasks.len() - open
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.row(tui.Box { width: .Fill }) { mut v =>
+            v.text(" todo", .{ bold: true, foreground: th.accent.foreground })
+            v.spacer(.Fill, .Hug)
+            let tail = if a.hide_done && done > 0 { " · done hidden" } else { "" }
+            v.text("$open open · $done done$tail ", .{ foreground: th.quiet.foreground })
+        }
+        v.divider(.{ foreground: th.border })
+        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            if rows.is_empty() {
+                let empty = if a.list.tasks.is_empty() { "   Nothing here yet. Press a to add a task." } else { "   All done. Press h to show finished tasks." }
+                v.text(empty, .{ foreground: th.quiet.foreground })
+            }
+            let end = std.num.min(a.scroll + a.page, rows.len())
+            for k in a.scroll..end {
+                let t = a.list.tasks[rows[k]]
+                let sel = k == a.cursor && a.mode is .Browse
+                let editing = a.mode is .Editing { id } && id == t.id
+                let ground = if sel || editing { th.selected } else { tui.Color {} }
+                v.row(tui.Box { width: .Fill, background: ground }) { mut v =>
+                    v.text(if sel || editing { " ▍" } else { "  " }, .{ foreground: th.accent.foreground })
+                    if t.done {
+                        v.text("✓ ", .{ foreground: th.ok.foreground })
+                        v.text_untrusted(t.text, .{ width: .Fill, strike: true, foreground: th.faint.foreground })
+                    } else {
+                        v.text("○ ", .{ foreground: th.quiet.foreground })
+                        v.text_untrusted(t.text, .{ width: .Fill, foreground: th.text.foreground })
+                    }
+                }
+            }
+        }
+        v.divider(.{ foreground: th.border })
+        if a.mode is .Browse {
+            if !a.status.is_empty() {
+                let ink = if a.status_error { th.danger.foreground } else { th.ok.foreground }
+                v.text_untrusted(" ${a.status}", .{ width: .Fill, foreground: ink })
+            } else {
+                v.rich(.{ width: .Fill }) { mut v =>
+                    hint(mut v, th, "a", "add")
+                    hint(mut v, th, "space", "done")
+                    hint(mut v, th, "e", "edit")
+                    hint(mut v, th, "d", "delete")
+                    hint(mut v, th, "u", "undo")
+                    hint(mut v, th, "J/K", "move")
+                    hint(mut v, th, "c", "clear")
+                    hint(mut v, th, "h", if a.hide_done { "show" } else { "hide" })
+                    hint(mut v, th, "q", "quit")
+                }
+            }
+        } else {
+            let label = if a.mode is .Adding { " new › " } else { " edit › " }
+            let text = a.input.text()
+            let at = a.input.caret()
+            let next = if at >= text.len() { at } else { next_boundary(text, at) }
+            v.rich(.{ width: .Fill }) { mut v =>
+                v.span(label, .{ bold: true, foreground: th.accent.foreground })
+                v.span(text[0..at], .{ foreground: th.text.foreground })
+                v.span(if next > at { text[at..next] } else { " " }, .{ reverse: true })
+                v.span(text[next..], .{ foreground: th.text.foreground })
+                if text.is_empty() { v.span(" what needs doing?", .{ foreground: th.faint.foreground }) }
+                v.span("   enter saves · esc cancels", .{ foreground: th.faint.foreground })
+            }
+        }
+    }
+}
+
+/// One `key label` pair in the footer.
+priv fn hint(mut v: tui.View<Msg>, th: tui.Theme, key: str, label: str) {
+    v.span(" $key", .{ bold: true, foreground: th.accent.foreground })
+    v.span(" $label ", .{ foreground: th.quiet.foreground })
+}
+
+/// The byte offset of the character after the one starting at `at`.
+priv fn next_boundary(s: str, at: u64) -> u64 {
+    loop (i: u64 = at + 1) {
+        if i >= s.len() || s.is_char_boundary(i) { break i }
+        continue(i + 1)
+    }
+}
+
+/// Saves the list, or puts why it could not be saved in the footer.
+priv fn persist(mut a: App) needs { std.sys.Fs } {
+    try {
+        save(a.list, a.path)?
+    } catch {
+        std.sys.IoError { kind, path } => complain(mut a, "Could not save $path: ${kind.message()}"),
+    }
+}
+
+/// One event through the loop: apply it, save if the list changed, redraw.
+priv fn step(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action needs { std.sys.Fs } {
+    match a.on_event(ev, raw) {
+        .Quit => .Quit,
+        .Save => {
+            persist(mut a)
+            .Redraw
+        }
+        .Stay => .Redraw,
+    }
+}
+
+/// Opens the full-screen view on the list at `path`; exits 1 when there is no terminal or the
+/// file cannot be read.
+pub fn run_ui(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("todo ui: needs a terminal (try todo list instead)")
+        return 1
+    }
+    let .Some(list) = open_list(path) else { return 1 }
+    let config = tui.RunConfig { title: "todo" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    let app = App.new(move list, path)
+    let status = tui.run(
+        mut rt, mut app, config, wake, inbox,
+        { mut a, mut v => a.draw(mut v) },
+        { _, move _msg => tui.Action.None },
+        { mut a, ev, raw => step(mut a, ev, raw) },
+    )
+    if status == 0 { 0 } else { 1 }
+}

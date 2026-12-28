@@ -1,0 +1,246 @@
+/// Drives `App.on_event` and `App.draw` headless, with no terminal.
+namespace todo.view_tests
+
+priv fn key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+priv fn press(mut a: todo.App, code: u32) -> todo.Step {
+    a.on_event(key(code), b"")
+}
+
+priv fn type_text(mut a: todo.App, s: str) {
+    for c in s.chars() {
+        let _ = press(mut a, c)
+    }
+}
+
+/// An app on three tasks, the second one done.
+priv fn three() -> todo.App {
+    let l = todo.List.new()
+    let _ = l.add("buy milk")
+    let b = l.add("call mom")
+    let _ = l.add("walk dog")
+    let _ = try l.mark(b, true)
+    todo.App.new(move l, "/t.json")
+}
+
+priv fn texts(a: todo.App) -> str {
+    let out = ""
+    for t in a.list.tasks { out.push("${t.text};") }
+    out
+}
+
+test "every key on an empty list is safe" {
+    let a = todo.App.new(todo.List.new(), "/t.json")
+    let codes: Vec<u32> = [
+        terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_PAGE_UP, terminal.KEY_PAGE_DOWN,
+        terminal.KEY_HOME, terminal.KEY_END, terminal.KEY_ENTER, terminal.KEY_DELETE,
+        terminal.KEY_BACKSPACE, ' ', 'x', 'd', 'e', 'J', 'K', 'u', 'c', 'h', 'h', 'g', 'G', 'j', 'k',
+    ]
+    for c in codes {
+        assert press(mut a, c) == todo.Step.Stay
+    }
+    assert a.cursor == 0 && a.list.tasks.is_empty() && a.mode == todo.Mode.Browse
+}
+
+test "a adds a task from typed text" {
+    let a = three()
+    assert press(mut a, 'a') == todo.Step.Stay
+    assert a.mode == todo.Mode.Adding
+    type_text(mut a, "quiz jk")
+    assert a.mode == todo.Mode.Adding
+    assert press(mut a, terminal.KEY_ENTER) == todo.Step.Save
+    assert a.mode == todo.Mode.Browse
+    assert a.list.tasks.len() == 4
+    assert a.list.tasks[3].text == "quiz jk"
+    assert a.list.tasks[3].id == 4
+    assert a.selected() == .Some(3)
+}
+
+test "escape cancels and empty text adds nothing" {
+    let a = three()
+    let _ = press(mut a, 'a')
+    type_text(mut a, "nope")
+    assert press(mut a, terminal.KEY_ESCAPE) == todo.Step.Stay
+    assert a.mode == todo.Mode.Browse && a.list.tasks.len() == 3
+    let _ = press(mut a, 'a')
+    type_text(mut a, "   ")
+    assert press(mut a, terminal.KEY_ENTER) == todo.Step.Stay
+    assert a.list.tasks.len() == 3
+    // The box starts empty next time.
+    let _ = press(mut a, 'a')
+    assert a.input.text() == ""
+}
+
+test "space toggles the selected task" {
+    let a = three()
+    assert press(mut a, ' ') == todo.Step.Save
+    assert a.list.tasks[0].done
+    assert press(mut a, terminal.KEY_ENTER) == todo.Step.Save
+    assert !a.list.tasks[0].done
+    let _ = press(mut a, 'j')
+    assert press(mut a, 'x') == todo.Step.Save
+    assert !a.list.tasks[1].done
+}
+
+test "moving stops at both ends" {
+    let a = three()
+    let _ = press(mut a, terminal.KEY_UP)
+    assert a.cursor == 0
+    for _ in 0..5 { let _ = press(mut a, terminal.KEY_DOWN) }
+    assert a.cursor == 2
+    let _ = press(mut a, 'g')
+    assert a.cursor == 0
+    let _ = press(mut a, 'G')
+    assert a.cursor == 2
+}
+
+test "h hides done tasks and keeps the selection" {
+    let a = three()
+    let _ = press(mut a, 'G')
+    assert a.selected() == .Some(2)
+    let _ = press(mut a, 'h')
+    assert a.visible().len() == 2
+    assert a.selected() == .Some(2)
+    // Finishing a task while done ones are hidden leaves the cursor on a real row.
+    assert press(mut a, ' ') == todo.Step.Save
+    assert a.visible().len() == 1
+    assert a.selected() == .Some(0)
+    let _ = press(mut a, ' ')
+    assert a.visible().is_empty()
+    assert a.selected() is .None
+    assert press(mut a, 'd') == todo.Step.Stay
+}
+
+test "delete then undo puts the task back in place" {
+    let a = three()
+    let _ = press(mut a, 'G')
+    assert press(mut a, 'd') == todo.Step.Save
+    assert texts(a) == "buy milk;call mom;"
+    assert a.cursor == 1
+    let _ = press(mut a, 'g')
+    assert press(mut a, 'd') == todo.Step.Save
+    assert texts(a) == "call mom;"
+    assert press(mut a, 'u') == todo.Step.Save
+    assert texts(a) == "buy milk;call mom;"
+    assert a.list.tasks[0].id == 1
+    assert a.selected() == .Some(0)
+    assert press(mut a, 'u') == todo.Step.Stay
+}
+
+test "c clears done tasks" {
+    let a = three()
+    let _ = press(mut a, 'G')
+    assert press(mut a, 'c') == todo.Step.Save
+    assert texts(a) == "buy milk;walk dog;"
+    assert a.cursor == 1
+    assert press(mut a, 'c') == todo.Step.Stay
+}
+
+test "J and K reorder the selected task" {
+    let a = three()
+    assert press(mut a, 'K') == todo.Step.Stay
+    assert press(mut a, 'J') == todo.Step.Save
+    assert texts(a) == "call mom;buy milk;walk dog;"
+    assert a.cursor == 1
+    let _ = press(mut a, 'J')
+    assert texts(a) == "call mom;walk dog;buy milk;"
+    assert press(mut a, 'J') == todo.Step.Stay
+    let _ = press(mut a, 'K')
+    assert texts(a) == "call mom;buy milk;walk dog;"
+}
+
+test "e edits the selected task" {
+    let a = three()
+    let _ = press(mut a, 'j')
+    let _ = press(mut a, 'e')
+    assert a.mode == todo.Mode.Editing { id: 2 }
+    assert a.input.text() == "call mom"
+    type_text(mut a, " today")
+    assert press(mut a, terminal.KEY_ENTER) == todo.Step.Save
+    assert a.list.tasks[1].text == "call mom today"
+    assert a.list.tasks[1].id == 2
+}
+
+test "q, escape and ctrl-c quit, but not while typing" {
+    let a = three()
+    assert press(mut a, 'q') == todo.Step.Quit
+    assert press(mut a, terminal.KEY_ESCAPE) == todo.Step.Quit
+    let _ = press(mut a, 'a')
+    assert press(mut a, 'q') == todo.Step.Stay
+    assert a.input.text() == "q"
+    let ctrl_c = terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    assert a.on_event(ctrl_c, b"") == todo.Step.Quit
+}
+
+test "key releases are ignored" {
+    let a = three()
+    let release = terminal.Event.Key { code: ' ', mods: 0, kind: terminal.KEY_RELEASE }
+    assert a.on_event(release, b"") == todo.Step.Stay
+    assert !a.list.tasks[0].done
+}
+
+test "a paste goes into the text box on one line" {
+    let a = three()
+    let _ = press(mut a, 'a')
+    let raw: Vec<u8> = b"xxtwo\nlines"
+    let ev = terminal.Event.Paste { span: std.bytes.Span { off: 2, len: 9 } }
+    assert a.on_event(ev, raw) == todo.Step.Stay
+    assert a.input.text() == "two lines"
+}
+
+test "a click selects the row under it" {
+    let a = three()
+    a.page = 10
+    let click = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: (todo.LIST_TOP + 2).to_u32(), mods: 0 }
+    let _ = a.on_event(click, b"")
+    assert a.cursor == 2
+    let below = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 5, row: (todo.LIST_TOP + 7).to_u32(), mods: 0 }
+    let _ = a.on_event(below, b"")
+    assert a.cursor == 2
+}
+
+test "the screen shows counts, tasks and keys" {
+    let a = three()
+    let app = tui.TestApp.new<todo.Msg>(80, 10)
+    let _ = app.draw { mut v => a.draw(mut v) }
+    assert app.contains("2 open · 1 done")
+    assert app.contains("○ buy milk")
+    assert app.contains("✓ call mom")
+    assert app.contains("space done")
+    assert app.row(todo.LIST_TOP).contains("▍")
+    let _ = press(mut a, 'a')
+    type_text(mut a, "new one")
+    let _ = app.draw { mut v => a.draw(mut v) }
+    assert app.contains("new › new one")
+}
+
+test "an empty list says how to start" {
+    let a = todo.App.new(todo.List.new(), "/t.json")
+    let app = tui.TestApp.new<todo.Msg>(80, 10)
+    let _ = app.draw { mut v => a.draw(mut v) }
+    assert app.contains("Press a to add a task")
+}
+
+test "a long list scrolls to keep the cursor on screen" {
+    let l = todo.List.new()
+    for i in 1..=30u64 { let _ = l.add("task $i") }
+    let a = todo.App.new(move l, "/t.json")
+    let app = tui.TestApp.new<todo.Msg>(60, 10)
+    let _ = app.draw { mut v => a.draw(mut v) }
+    assert a.page == 6
+    let _ = press(mut a, 'G')
+    let _ = app.draw { mut v => a.draw(mut v) }
+    assert a.cursor == 29
+    assert a.scroll == 24
+    assert app.contains("task 30")
+    assert !app.contains("task 1 ")
+}
+
+test "the key hints fit in 80 columns" {
+    let a = three()
+    let app = tui.TestApp.new<todo.Msg>(80, 10)
+    let _ = app.draw { mut v => a.draw(mut v) }
+    assert app.row(9).contains("q quit")
+}
