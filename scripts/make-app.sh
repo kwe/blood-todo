@@ -1,0 +1,42 @@
+#!/bin/sh
+# Builds the binary and wraps it into build/Todo.app, a double-clickable desktop window.
+set -eu
+cd "$(dirname "$0")/.."
+
+command -v blood >/dev/null || PATH="$HOME/.blood/bin:$PATH"
+mkdir -p bin
+blood build -o bin/todo
+
+app=build/Todo.app
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp bin/todo "$app/Contents/Resources/todo"
+
+cat > "$app/Contents/MacOS/Todo" <<'EOF'
+#!/bin/sh
+exec "$(dirname "$0")/../Resources/todo" gui
+EOF
+chmod +x "$app/Contents/MacOS/Todo"
+
+cat > "$app/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Todo</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.blood-todo</string>
+    <key>CFBundleExecutable</key>
+    <string>Todo</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+EOF
+
+echo "Built $app"

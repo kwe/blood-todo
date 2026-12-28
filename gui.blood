@@ -1,0 +1,243 @@
+/// The desktop window (`todo gui`). The data file is the source of truth: the CLI, the terminal
+/// view and the server can change it while the window is open, so every edit is applied to a
+/// fresh load, never to the list on screen.
+namespace todo
+
+/// The window's size in points.
+pub const GUI_WIDTH: f32 = 420.0
+pub const GUI_HEIGHT: f32 = 560.0
+
+/// Why the banner is showing. A good load clears a read failure; only a good save clears a
+/// write failure, so the once-a-second refresh cannot hide it.
+@derive(Eq)
+pub enum GuiError {
+    Read { text: str },
+    Write { text: str },
+}
+
+/// What the window shows: the list as last read from `path`, and the text being typed.
+pub struct GuiState {
+    list: List
+    path: str
+    draft: str = ""
+    show_done: bool = true
+    error: Option<GuiError> = .None
+    /// Set until the text field has been given its first focus.
+    wants_focus: bool = true
+}
+
+/// One change to the stored list.
+pub enum GuiEdit {
+    Add { text: str },
+    SetDone { id: u64, done: bool },
+    Remove { id: u64 },
+    ClearDone,
+}
+
+/// Everything that can happen in the window.
+pub enum GuiMsg {
+    Draft { text: str },
+    Add,
+    /// Carries the wanted state, so a task already changed elsewhere is not flipped back.
+    Toggle { id: u64, done: bool },
+    Remove { id: u64 },
+    ClearDone,
+    ShowDone,
+    Refresh,
+    Focus,
+}
+
+/// Applies `edit` to `l` and returns whether it changed anything. An id that is gone changes
+/// nothing.
+pub fn gui_apply(mut l: List, edit: GuiEdit) -> bool {
+    try {
+        match edit {
+            .Add { text } => {
+                let text = text.trim()
+                if text.is_empty() { return false }
+                let _ = l.add(text)
+            }
+            .SetDone { id, done } => l.mark(id, done)?,
+            .Remove { id } => l.remove(id)?,
+            .ClearDone => return l.clear_done() > 0,
+        }
+        true
+    } catch {
+        NoSuchTask { .. } => false
+    }
+}
+
+/// Loads the file, applies `edit`, saves, and shows the result. Returns whether the file now
+/// reflects the edit; on failure `s.error` says why and the file is left as it was.
+priv fn gui_commit(mut s: GuiState, edit: GuiEdit) -> bool needs { std.sys.Fs } {
+    if !gui_reload(mut s) { return false }
+    let next = s.list.clone()
+    if !gui_apply(mut next, edit) {
+        return true
+    }
+    try {
+        save(next, s.path)?
+        s.list = next
+        s.error = .None
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            s.error = .Some(.Write { text: "Couldn't save $path: ${kind.message()}" })
+            false
+        }
+    }
+}
+
+/// Reads the file again. The draft is left alone.
+priv fn gui_reload(mut s: GuiState) -> bool needs { std.sys.Fs } {
+    let failure = try {
+        s.list = load(s.path)?
+        ""
+    } catch {
+        std.json.Bad { at, expected, .. } => "it is not a todo file (at byte $at, expected $expected)",
+        std.Malformed { .. } => "it is not valid UTF-8",
+        std.sys.IoError { kind, .. } => "${kind.message()}",
+    }
+    if !failure.is_empty() {
+        s.error = .Some(.Read { text: "Couldn't read ${s.path}: $failure" })
+        return false
+    }
+    if s.error is .Some(.Read { .. }) { s.error = .None }
+    true
+}
+
+/// The key path of the text field, for giving it focus.
+pub fn gui_field_id() -> ui.Id {
+    ui.key("root").child("entry").child("field").child("draft")
+}
+
+/// The only place the window's state changes.
+pub fn gui_on(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.Fs } {
+    match move msg {
+        .Draft { text } => s.draft = text,
+        .Add => {
+            if !s.draft.trim().is_empty() && gui_commit(mut s, .Add { text: s.draft.clone() }) {
+                s.draft = ""
+            }
+            cmds.focus(gui_field_id())
+        }
+        .Toggle { id, done } => { let _ = gui_commit(mut s, .SetDone { id, done }) }
+        .Remove { id } => { let _ = gui_commit(mut s, .Remove { id }) }
+        .ClearDone => { let _ = gui_commit(mut s, .ClearDone) }
+        .ShowDone => s.show_done = !s.show_done,
+        .Refresh => { let _ = gui_reload(mut s) }
+        .Focus => {
+            s.wants_focus = false
+            cmds.focus(gui_field_id())
+        }
+    }
+}
+
+/// Draws the window for `s`.
+pub fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(20.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let card = v.style(ui.Style {
+        radius: 12.0, corners: .Squircle, bg: .Some(t.surface)
+        border_w: 1.0, border: .Some(t.border), clip_children: true
+    })
+    let open = s.list.open_count()
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
+        v.row("head", ui.Box { align: .Center }) { mut v =>
+            v.text("title", "Todo", title)
+            v.space()
+            v.text("count", "$open open", muted)
+        }
+        v.row("entry", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.col("field", ui.Box {}) { mut v =>
+                // The label doubles as the placeholder, and is drawn in this colour too.
+                let ink = if s.draft.is_empty() { t.subtle } else { t.text }
+                let field = v.style(ui.Style {
+                    pad: ui.Insets.xy(10.0, 8.0), radius: 8.0, bg: .Some(t.surface)
+                    color: .Some(ink), border_w: 1.0, border: .Some(t.border)
+                    focus_for: gui_field_id()
+                })
+                v.field("draft", "What needs doing?", s.draft,
+                    ui.FieldSpec { style: field, h: .Fixed { pt: 36.0 } }, |move text| GuiMsg.Draft { text })
+                v.on_key(.Enter, ui.Mods {}, .Add)
+            }
+            let primary = ui.kit.ButtonStyle { kind: .Primary, size: .Lg, radius: 8.0 }
+            ui.kit.button(mut v, "add", "Add", primary, .Dark, .Add)
+        }
+        if s.error is .Some(e) {
+            let danger = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xf87171u32, 1.0)) })
+            match e {
+                .Read { text } => v.text("error", text, danger),
+                .Write { text } => v.text("error", text, danger),
+            }
+        }
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            let done_count = s.list.tasks.len() - open
+            let visible = if s.show_done { s.list.tasks.len() } else { open }
+            if visible == 0 {
+                let note = if done_count == 0 { "Nothing to do yet." } else { "Nothing left to do." }
+                v.text("empty", note, muted)
+            } else {
+                v.col("card", ui.Box { style: card }) { mut v =>
+                    let first = true
+                    for task in s.list.tasks {
+                        if task.done && !s.show_done { continue }
+                        if !first { ui.kit.divider_h(mut v, "d${task.id}", .Dark) }
+                        first = false
+                        gui_row(mut v, task)
+                    }
+                }
+            }
+        }
+        v.row("footer", ui.Box { align: .Center }) { mut v =>
+            v.col("show", ui.Box { w: .Fixed { pt: 160.0 } }) { mut v =>
+                ui.kit.switch(mut v, "done", "Show done", s.show_done, .ShowDone, .Dark)
+            }
+            v.space()
+            let clear = ui.kit.ButtonStyle { radius: 8.0, disabled: s.list.tasks.len() == open }
+            ui.kit.button(mut v, "clear", "Clear done", clear, .Dark, .ClearDone)
+        }
+    }
+}
+
+/// One task: its checkbox, its text (wrapping when long), and its delete button.
+priv fn gui_row(mut v: ui.View<GuiMsg>, task: Task) {
+    let t = ui.Theme.dark()
+    let pad = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0) })
+    let ink = v.style(ui.Style { color: .Some(if task.done { t.subtle } else { t.text }) })
+    v.row_ix(task.id, ui.Box { align: .Center, gap: 8.0, style: pad }) { mut v =>
+        let symbol = if task.done { "checkmark.circle.fill" } else { "circle" }
+        let action = if task.done { "Mark not done" } else { "Mark done" }
+        ui.kit.icon_button(mut v, "toggle", "$action: ${task.text}", symbol, .Md, .Ghost, .Dark,
+            GuiMsg.Toggle { id: task.id, done: !task.done })
+        v.col("body", ui.Box {}) { mut v => v.text("text", task.text, ink) }
+        ui.kit.icon_button(mut v, "delete", "Delete: ${task.text}", "xmark", .Sm, .Ghost, .Dark,
+            GuiMsg.Remove { id: task.id })
+    }
+}
+
+/// Opens the window on the list at `path` and runs it until it closes. Exits 2 if the window
+/// cannot be opened. An unreadable file opens the window with the error showing (an app opened
+/// from Finder has no stderr), and every edit refuses until the file reads again.
+pub fn run_gui(path: str) -> u8 needs { std.sys.Fs, ui.WindowHost } {
+    let state = GuiState { list: List.new(), path: path.clone() }
+    let _ = gui_reload(mut state)
+    let r = ui.app.Runner.open<ui.app.Main, GuiMsg>()
+    defer r.close()
+    // `ui.app.run` has no timers, so this runs the loop itself to re-read the file.
+    while r.next(
+        mut state,
+        { s, mut sh =>
+            sh.window(ui.app.MAIN, "Todo", GUI_WIDTH, GUI_HEIGHT)
+            sh.every("refresh", std.time.millis(1000), .Refresh)
+            if s.wants_focus { sh.every("focus", std.time.millis(30), .Focus) }
+        },
+        { _id, s, mut v => gui_draw(s, mut v) },
+        { mut s, move msg, mut cmds => gui_on(mut s, move msg, mut cmds) },
+    ) {
+        if r.open_error_count() > 0 { return 2 }
+    }
+    if r.open_error_count() > 0 { 2 } else { 0 }
+}
