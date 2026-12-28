@@ -1,0 +1,181 @@
+/// The desktop window: what its messages do to the file, and that the drawn controls are wired.
+namespace todo.gui_tests
+
+priv fn send(mut s: todo.GuiState, move msg: todo.GuiMsg) needs { std.sys.Fs } {
+    let cmds = ui.Cmds.new<todo.GuiMsg>()
+    todo.gui_on(mut s, move msg, mut cmds)
+}
+
+priv fn type_and_add(mut s: todo.GuiState, text: str) needs { std.sys.Fs } {
+    send(mut s, .Draft { text: text.clone() })
+    send(mut s, .Add)
+}
+
+priv fn stored(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    todo.load(path)?.render(true)
+}
+
+priv fn gui_state() -> todo.GuiState {
+    todo.GuiState { list: todo.List.new(), path: "/g.json" }
+}
+
+test "gui add saves trimmed text, clears the field and ignores blank text" {
+    provide { std.sys.MemFs } {
+        let s = gui_state()
+        type_and_add(mut s, "   ")
+        assert !std.sys.Fs.exists("/g.json")?
+        type_and_add(mut s, "  buy milk ")
+        assert stored("/g.json")? == "  1 [ ] buy milk\n\n1 open task, 0 done\n"
+        assert s.draft == "" && s.list.tasks.len() == 1
+    }
+}
+
+test "gui toggle, remove and clear done persist" {
+    provide { std.sys.MemFs } {
+        let s = gui_state()
+        type_and_add(mut s, "a")
+        type_and_add(mut s, "b")
+        type_and_add(mut s, "c")
+        send(mut s, .Toggle { id: 1, done: true })
+        send(mut s, .Remove { id: 2 })
+        assert stored("/g.json")? == "  1 [x] a\n  3 [ ] c\n\n1 open task, 1 done\n"
+        send(mut s, .ClearDone)
+        assert stored("/g.json")? == "  3 [ ] c\n\n1 open task, 0 done\n"
+        assert s.list == todo.load("/g.json")?
+    }
+}
+
+test "gui edits keep changes made elsewhere" {
+    provide { std.sys.MemFs } {
+        let s = gui_state()
+        type_and_add(mut s, "mine")
+        let other = todo.load("/g.json")?
+        let _ = other.add("from the CLI")
+        todo.save(other, "/g.json")?
+        type_and_add(mut s, "also mine")
+        assert stored("/g.json")? == "  1 [ ] mine\n  2 [ ] from the CLI\n  3 [ ] also mine\n\n3 open tasks, 0 done\n"
+    }
+}
+
+test "gui toggle does not flip back a task already done elsewhere" {
+    provide { std.sys.MemFs } {
+        let s = gui_state()
+        type_and_add(mut s, "a")
+        let other = todo.load("/g.json")?
+        other.mark(1, true)?
+        todo.save(other, "/g.json")?
+        send(mut s, .Toggle { id: 1, done: true })
+        assert todo.load("/g.json")?.tasks[0].done
+    }
+}
+
+test "gui toggle of a task deleted elsewhere is quiet and does not bring it back" {
+    provide { std.sys.MemFs } {
+        let s = gui_state()
+        type_and_add(mut s, "a")
+        todo.save(todo.List { next_id: 2 }, "/g.json")?
+        let before = std.sys.Fs.read_text("/g.json")?
+        send(mut s, .Toggle { id: 1, done: true })
+        assert s.error is .None
+        assert s.list.tasks.is_empty()
+        assert std.sys.Fs.read_text("/g.json")? == before
+    }
+}
+
+test "gui refresh shows outside changes and keeps the draft" {
+    provide { std.sys.MemFs } {
+        let s = gui_state()
+        send(mut s, .Draft { text: "half typ" })
+        let other = todo.List.new()
+        let _ = other.add("from the CLI")
+        todo.save(other, "/g.json")?
+        send(mut s, .Refresh)
+        assert s.list == other
+        assert s.draft == "half typ"
+    }
+}
+
+test "gui leaves a corrupt file alone, keeps the draft, and recovers once it is fixed" {
+    provide { std.sys.MemFs } {
+        let s = gui_state()
+        std.sys.write_text("/g.json", "not json")?
+        type_and_add(mut s, "a")
+        assert s.error is .Some(.Read { .. })
+        assert s.draft == "a"
+        send(mut s, .ClearDone)
+        send(mut s, .Refresh)
+        assert s.error is .Some(.Read { .. })
+        assert std.sys.Fs.read_text("/g.json")? == "not json"
+        todo.save(todo.List.new(), "/g.json")?
+        send(mut s, .Refresh)
+        assert s.error is .None
+    }
+}
+
+test "gui window draws the empty and filled list, and its controls work" {
+    provide { std.sys.MemFs } {
+        let s = gui_state()
+        let w = ui.Scene.open<todo.GuiMsg>(256, todo.GUI_WIDTH, todo.GUI_HEIGHT)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, todo.gui_draw)
+        let entry = ui.key("root").child("entry")
+        let card = ui.key("root").child("list").child("card")
+        assert w.rect_of(card) is .None
+
+        type_and_add(mut s, "x".repeat(300))
+        type_and_add(mut s, "short")
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, todo.gui_draw)
+        let delete = card.index(1).child("delete").child("action")
+        let .Some(r) = w.rect_of(delete) else { assert false; return }
+        assert r.w > 0.0 && r.x + r.w <= todo.GUI_WIDTH
+
+        send(mut s, .Draft { text: "typed" })
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, todo.gui_draw)
+        w.input_with(mut s, .Activate { id: entry.child("add") }, todo.gui_draw,
+            { mut s, move msg, move cmds => todo.gui_on(mut s, move msg, mut cmds); move cmds })
+        assert todo.load("/g.json")?.tasks[2].text == "typed"
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, todo.gui_draw)
+        assert w.focused() == todo.gui_field_id()
+
+        for ev in [ui.Input.Commit { text: "by keyboard" }, ui.Input.Key { key: .Enter }] {
+            w.input_with(mut s, ev, todo.gui_draw,
+                { mut s, move msg, move cmds => todo.gui_on(mut s, move msg, mut cmds); move cmds })
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, todo.gui_draw)
+        }
+        assert todo.load("/g.json")?.tasks[3].text == "by keyboard"
+        assert s.draft == ""
+
+        w.input_with(mut s, .Activate { id: card.index(2).child("toggle").child("action") }, todo.gui_draw,
+            { mut s, move msg, move cmds => todo.gui_on(mut s, move msg, mut cmds); move cmds })
+        assert todo.load("/g.json")?.tasks[1].done
+
+        let done_row = card.index(2).child("delete").child("action")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, todo.gui_draw)
+        assert w.rect_of(done_row) is .Some(_)
+        w.input_with(mut s, .Activate { id: ui.key("root").child("footer").child("show").child("done").child("action") },
+            todo.gui_draw, { mut s, move msg, move cmds => todo.gui_on(mut s, move msg, mut cmds); move cmds })
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, todo.gui_draw)
+        assert !s.show_done
+        assert w.rect_of(done_row) is .None
+
+        std.sys.write_text("/g.json", "not json")?
+        send(mut s, .Refresh)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, todo.gui_draw)
+        let .Some(banner) = w.rect_of(ui.key("root").child("error")) else { assert false; return }
+        assert banner.w > 0.0 && banner.x + banner.w <= todo.GUI_WIDTH
+    }
+}
+
+test "gui reports a failed save and keeps the draft" {
+    provide { std.sys.MemFs } {
+        let s = todo.GuiState { list: todo.List.new(), path: "/no/such/dir/g.json" }
+        type_and_add(mut s, "a")
+        assert s.error is .Some(.Write { .. })
+        assert s.draft == "a"
+        send(mut s, .Refresh)
+        assert s.error is .Some(.Write { .. })
+    }
+}
