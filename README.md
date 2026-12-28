@@ -78,3 +78,7 @@ Tasks are stored as JSON in `$TODO_FILE`, or `~/.todos.json` when that isn't set
 | `api.blood` | The JSON API and server |
 | `web.blood` | The web page |
 | `*_tests.blood` | Tests |
+
+## License
+
+[MIT](LICENSE)
