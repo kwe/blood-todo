@@ -1,7 +1,8 @@
 /// The `todo` command line: parse a subcommand, apply it to the stored list, report the result.
 namespace todo
 
-/// A small todo list for the terminal. Tasks are kept in $TODO_DB (default ~/.todos.db).
+/// A small todo list for the terminal. Tasks are kept in $TODO_DB (default ~/.todos.db,
+/// or next to $TODO_FILE when only that is set).
 @derive(cli.Command)
 @cli.Command(name: "todo", version: "0.4.0")
 pub enum Cmd {

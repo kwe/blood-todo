@@ -7,22 +7,31 @@ priv const EDIT_BUSY_MS: u64 = 2000
 /// The window re-reads every second on its UI thread, so a read gives up at once and tries later.
 priv const READ_BUSY_MS: u64 = 50
 
-/// The database: `$TODO_DB` if set, else `~/.todos.db`, else `todos.db` here.
+/// The database: `$TODO_DB` if set; else next to `$TODO_FILE` if that is set, so each list keeps
+/// its own database; else `~/.todos.db`, else `todos.db` here.
 pub fn db_path() -> str needs { std.sys.Env } {
-    path_from("TODO_DB", ".todos.db", "todos.db")
+    if set_var("TODO_DB") is .Some(path) { return path }
+    if set_var("TODO_FILE") is .Some(file) {
+        let stem = if file.ends_with(".json") { file[0..file.len() - 5].clone() } else { file }
+        return "$stem.db"
+    }
+    in_home(".todos.db", "todos.db")
 }
 
 /// The JSON file a new database imports: `$TODO_FILE` if set, else `~/.todos.json`, else
 /// `todos.json` here.
 pub fn legacy_path() -> str needs { std.sys.Env } {
-    path_from("TODO_FILE", ".todos.json", "todos.json")
+    set_var("TODO_FILE") ?? in_home(".todos.json", "todos.json")
 }
 
-priv fn path_from(var: str, in_home: str, here: str) -> str needs { std.sys.Env } {
-    if std.sys.Env.var(var) is .Some(p) && !p.is_empty() { return p }
-    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
-        return std.path.join(home, in_home)
-    }
+/// The value of `var`, or `.None` when it is unset or empty.
+priv fn set_var(var: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(var) is .Some(value) && !value.is_empty() { return .Some(value) }
+    .None
+}
+
+priv fn in_home(name: str, here: str) -> str needs { std.sys.Env } {
+    if set_var("HOME") is .Some(home) { return std.path.join(home, name) }
     here.clone()
 }
 
@@ -169,6 +178,24 @@ test "the paths come from the environment, then HOME" {
         std.sys.Env.Test.set("TODO_DB", "/tmp/t.db")
         std.sys.Env.Test.set("TODO_FILE", "/tmp/t.json")
         assert db_path() == "/tmp/t.db" && legacy_path() == "/tmp/t.json"
+    }
+}
+
+test "without TODO_DB the database goes next to TODO_FILE" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ana")
+        std.sys.Env.Test.set("TODO_DB", "")
+        let cases = [
+            ("/w/work.json", "/w/work.db"),
+            ("/w/work", "/w/work.db"),
+            ("/w/work.txt", "/w/work.txt.db"),
+            ("/w.json/list", "/w.json/list.db"),
+            ("", "/home/ana/.todos.db"),
+        ]
+        for (file, db) in cases {
+            std.sys.Env.Test.set("TODO_FILE", file)
+            assert db_path() == db
+        }
     }
 }
 

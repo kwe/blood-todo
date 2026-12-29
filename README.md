@@ -82,7 +82,7 @@ Empty text or a body that isn't the expected JSON gets `422`; a database that ca
 
 ## Data
 
-Tasks are stored in a SQLite database: `$TODO_DB`, or `~/.todos.db` when that isn't set (`todos.db` in the current directory when there is no `$HOME`). Each change is one write transaction, so two programs changing the list at once don't lose each other's edits. A file that isn't a database is reported and left as it was.
+Tasks are stored in a SQLite database: `$TODO_DB` if set. If it isn't but `$TODO_FILE` is, the database is next to that file, with `.db` in place of `.json` (or added to the name when it doesn't end in `.json`). Otherwise it is `~/.todos.db` (`todos.db` in the current directory when there is no `$HOME`). Each change is one write transaction, so two programs changing the list at once don't lose each other's edits. A file that isn't a database is reported and left as it was.
 
 While a `todo` program has the database open, SQLite keeps two more files next to it, `todos.db-wal` and `todos.db-shm` (named after the database). The last program to close removes them. Don't delete or separate them while they exist, because the `-wal` file can hold changes that aren't in the database file yet. The same applies to copying: copy the database when no `todo` is running.
 
@@ -90,7 +90,7 @@ While a `todo` program has the database open, SQLite keeps two more files next t
 
 Earlier versions kept the list in `$TODO_FILE`, or `~/.todos.json`. The first run that creates a database imports that file, and says so on stderr. The file is never changed or deleted, and it is never imported again, even if you empty the list. If it can't be read, nothing is created until you fix or move it.
 
-`$TODO_FILE` now only names the file to import. If you used it to keep separate lists, set `$TODO_DB` as well, once per list.
+If you use `$TODO_FILE` to keep separate lists, each one gets its own database next to it: `work.json` is imported into `work.db`.
 
 ## Layout
 
