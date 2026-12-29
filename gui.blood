@@ -7,21 +7,16 @@ namespace todo
 pub const GUI_WIDTH: f32 = 420.0
 pub const GUI_HEIGHT: f32 = 560.0
 
-/// Why the banner is showing. A good load clears a read failure; only a good save clears a
-/// write failure, so the once-a-second refresh cannot hide it.
-@derive(Eq)
-pub enum GuiError {
-    Read { text: str },
-    Write { text: str },
-}
-
 /// What the window shows: the list as last read from `path`, and the text being typed.
 pub struct GuiState {
     list: List
     path: str
     draft: str = ""
     show_done: bool = true
-    error: Option<GuiError> = .None
+    /// Why the file last failed to read. A good read clears it.
+    read_error: Option<str> = .None
+    /// Why the last save failed. Only a good save clears it, so a refresh cannot hide it.
+    write_error: Option<str> = .None
     /// Set until the text field has been given its first focus.
     wants_focus: bool = true
 }
@@ -68,7 +63,7 @@ pub fn gui_apply(mut l: List, edit: GuiEdit) -> bool {
 }
 
 /// Loads the file, applies `edit`, saves, and shows the result. Returns whether the file now
-/// reflects the edit; on failure `s.error` says why and the file is left as it was.
+/// reflects the edit; on failure `s.read_error` or `s.write_error` says why and the file is left as it was.
 priv fn gui_commit(mut s: GuiState, edit: GuiEdit) -> bool needs { std.sys.Fs } {
     if !gui_reload(mut s) { return false }
     let next = s.list.clone()
@@ -78,11 +73,11 @@ priv fn gui_commit(mut s: GuiState, edit: GuiEdit) -> bool needs { std.sys.Fs } 
     try {
         save(next, s.path)?
         s.list = next
-        s.error = .None
+        s.write_error = .None
         true
     } catch {
         std.sys.IoError { kind, path } => {
-            s.error = .Some(.Write { text: "Couldn't save $path: ${kind.message()}" })
+            s.write_error = .Some("Couldn't save $path: ${kind.message()}")
             false
         }
     }
@@ -99,10 +94,10 @@ priv fn gui_reload(mut s: GuiState) -> bool needs { std.sys.Fs } {
         std.sys.IoError { kind, .. } => "${kind.message()}",
     }
     if !failure.is_empty() {
-        s.error = .Some(.Read { text: "Couldn't read ${s.path}: $failure" })
+        s.read_error = .Some("Couldn't read ${s.path}: $failure")
         return false
     }
-    if s.error is .Some(.Read { .. }) { s.error = .None }
+    s.read_error = .None
     true
 }
 
@@ -166,13 +161,9 @@ pub fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
             let primary = ui.kit.ButtonStyle { kind: .Primary, size: .Lg, radius: 8.0 }
             ui.kit.button(mut v, "add", "Add", primary, .Dark, .Add)
         }
-        if s.error is .Some(e) {
-            let danger = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xf87171u32, 1.0)) })
-            match e {
-                .Read { text } => v.text("error", text, danger),
-                .Write { text } => v.text("error", text, danger),
-            }
-        }
+        let danger = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xf87171u32, 1.0)) })
+        if s.read_error is .Some(text) { v.text("error", text, danger) }
+        if s.write_error is .Some(text) { v.text("write_error", text, danger) }
         v.scroll("list", ui.Box { h: .Fill }) { mut v =>
             let done_count = s.list.tasks.len() - open
             let visible = if s.show_done { s.list.tasks.len() } else { open }
@@ -218,10 +209,10 @@ priv fn gui_row(mut v: ui.View<GuiMsg>, task: Task) {
     }
 }
 
-/// Opens the window on the list at `path` and runs it until it closes. Exits 2 if the window
-/// cannot be opened. An unreadable file opens the window with the error showing (an app opened
+/// Opens the window on the list at `path` and runs it until it closes. Exits 2, saying why on
+/// stderr, if the window cannot be opened (no desktop session, as over SSH). An unreadable file opens the window with the error showing (an app opened
 /// from Finder has no stderr), and every edit refuses until the file reads again.
-pub fn run_gui(path: str) -> u8 needs { std.sys.Fs, ui.WindowHost } {
+pub fn run_gui(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
     let state = GuiState { list: List.new(), path: path.clone() }
     let _ = gui_reload(mut state)
     let r = ui.app.Runner.open<ui.app.Main, GuiMsg>()
@@ -237,7 +228,9 @@ pub fn run_gui(path: str) -> u8 needs { std.sys.Fs, ui.WindowHost } {
         { _id, s, mut v => gui_draw(s, mut v) },
         { mut s, move msg, mut cmds => gui_on(mut s, move msg, mut cmds) },
     ) {
-        if r.open_error_count() > 0 { return 2 }
+        if r.open_error_count() > 0 { break }
     }
-    if r.open_error_count() > 0 { 2 } else { 0 }
+    if r.open_error_count() == 0 { return 0 }
+    std.sys.Stdio.eprintln("todo gui: couldn't open a window; it needs a desktop session")
+    2
 }
