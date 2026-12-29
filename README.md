@@ -88,7 +88,7 @@ While a `todo` program has the database open, SQLite keeps two more files next t
 
 ### Upgrading from the JSON file
 
-Earlier versions kept the list in `$TODO_FILE`, or `~/.todos.json`. The first run that creates a database imports that file, and says so on stderr. The file is never changed or deleted, and it is never imported again, even if you empty the list. If it can't be read, nothing is created until you fix or move it.
+Earlier versions kept the list in `$TODO_FILE`, or `~/.todos.json`. The first run that creates a database imports that file, and says so on stderr. The file is never changed or deleted, and it is never imported again, even if you empty the list. If it can't be imported (it can't be read, two tasks share an id, or an id is larger than 9007199254740991), nothing is created until you fix or move it.
 
 If you use `$TODO_FILE` to keep separate lists, each one gets its own database next to it: `work.json` is imported into `work.db`.
 

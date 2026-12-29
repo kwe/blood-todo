@@ -122,10 +122,10 @@ priv fn trouble(path: str, e: sql.Error) -> Trouble {
 pub fn prepare_at(path: str, legacy: str) -> Result<Option<u64>, Trouble> needs { std.sys.Fs, std.sys.Clock } {
     try {
         try {
-            check_legacy(path, legacy)?
+            check_before_open(path, legacy)?
             provide { sql.sqlite.Open(path, busy_ms: EDIT_BUSY_MS) } { .Ok(prepare(legacy)?) }
         } catch {
-            BadLegacy { path: from, why } => .Err(Trouble { path: from, why, busy: false }),
+            Refused { path: from, why } => .Err(Trouble { path: from, why, busy: false }),
             _ => ?,
         }
     } catch {
@@ -138,13 +138,13 @@ pub fn prepare_at(path: str, legacy: str) -> Result<Option<u64>, Trouble> needs 
 pub fn load_at(path: str, legacy: str) -> Result<List, Trouble> needs { std.sys.Fs, std.sys.Clock } {
     try {
         try {
-            check_legacy(path, legacy)?
+            check_before_open(path, legacy)?
             provide { sql.sqlite.Open(path, busy_ms: READ_BUSY_MS) } {
                 let _ = prepare(legacy)?
                 .Ok(load()?)
             }
         } catch {
-            BadLegacy { path: from, why } => .Err(Trouble { path: from, why, busy: false }),
+            Refused { path: from, why } => .Err(Trouble { path: from, why, busy: false }),
             _ => ?,
         }
     } catch {
@@ -156,13 +156,13 @@ pub fn load_at(path: str, legacy: str) -> Result<List, Trouble> needs { std.sys.
 pub fn edit_at(path: str, legacy: str, edit: Edit) -> Result<Applied, Trouble> needs { std.sys.Fs, std.sys.Clock } {
     try {
         try {
-            check_legacy(path, legacy)?
+            check_before_open(path, legacy)?
             provide { sql.sqlite.Open(path, busy_ms: EDIT_BUSY_MS) } {
                 let _ = prepare(legacy)?
                 .Ok(apply_edit(edit)?)
             }
         } catch {
-            BadLegacy { path: from, why } => .Err(Trouble { path: from, why, busy: false }),
+            Refused { path: from, why } => .Err(Trouble { path: from, why, busy: false }),
             _ => ?,
         }
     } catch {

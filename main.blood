@@ -142,7 +142,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     } catch { u => return cli.report(u) }
     try {
         try {
-            check_legacy(path, legacy)?
+            check_before_open(path, legacy)?
             provide { sql.sqlite.Open(path, .{}) } {
                 if prepare(legacy)? is .Some(n) { announce_import(n, legacy) }
                 if ui_wanted {
@@ -154,8 +154,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
                 }
             }
         } catch {
-            BadLegacy { path: from, why } => {
-                std.sys.Stdio.eprintln("todo: $from: $why; fix or move it")
+            Refused { path: from, why } => {
+                std.sys.Stdio.eprintln("todo: $from: $why")
                 1
             }
             _ => ?,
