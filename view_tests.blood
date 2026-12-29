@@ -247,11 +247,11 @@ test "the key hints fit in 80 columns" {
 
 // Below: keypresses through `App.handle`, with the file changed elsewhere in between.
 
-priv fn send(mut a: todo.App, code: u32) -> todo.Step needs { sql.Db, std.sys.Fs } {
+priv fn send(mut a: todo.App, code: u32) -> todo.Step needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     a.handle(key(code), b"")
 }
 
-priv fn send_text(mut a: todo.App, s: str) needs { sql.Db, std.sys.Fs } {
+priv fn send_text(mut a: todo.App, s: str) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     for c in s.chars() {
         let _ = send(mut a, c)
     }
@@ -259,7 +259,7 @@ priv fn send_text(mut a: todo.App, s: str) needs { sql.Db, std.sys.Fs } {
 }
 
 /// An app opened on a database holding "a" and "b", ids 1 and 2.
-priv fn opened() -> todo.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error, todo.Refused } {
+priv fn opened() -> todo.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock } fails { sql.Error, todo.Refused } {
     let _ = todo.prepare("/none.json")?
     elsewhere(.Add { text: "a" })?
     elsewhere(.Add { text: "b" })?
@@ -267,7 +267,7 @@ priv fn opened() -> todo.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fai
 }
 
 /// What the CLI would do while the view is open.
-priv fn elsewhere(edit: todo.Edit) needs { sql.Db } fails { sql.Error } {
+priv fn elsewhere(edit: todo.Edit) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     assert todo.apply_edit(edit)?.changed
 }
 

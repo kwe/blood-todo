@@ -52,7 +52,7 @@ pub fn parse_args(args: Vec<str>) -> Cmd fails { cli.Usage } {
 
 /// Applies `cmd` to the stored list and returns what to print. Nothing is stored when any id is
 /// unknown.
-pub fn run(move cmd: Cmd) -> str needs { sql.Db } fails { sql.Error, NoSuchTask, cli.Usage } {
+pub fn run(move cmd: Cmd) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, NoSuchTask, cli.Usage } {
     match cmd {
         Cmd.List { all } => load()?.render(all),
         Cmd.Add { words } => {
@@ -94,7 +94,7 @@ pub fn run(move cmd: Cmd) -> str needs { sql.Db } fails { sql.Error, NoSuchTask,
 }
 
 /// Marks every task in `ids`, or none if one is unknown.
-priv fn set_done(ids: Vec<u64>, done: bool, verb: str) -> str needs { sql.Db } fails { sql.Error, NoSuchTask } {
+priv fn set_done(ids: Vec<u64>, done: bool, verb: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, NoSuchTask } {
     update<str, NoSuchTask>(|mut l: List| -> str {
         let out = ""
         for id in ids {
@@ -170,7 +170,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
 
 /// Runs one command against the open database at `path`: exits 0 on success, 1 on a database or
 /// task error, 2 on a usage error.
-pub fn cli_main(move cmd: Cmd, path: str) -> u8 needs { sql.Db, std.sys.Stdio } {
+pub fn cli_main(move cmd: Cmd, path: str) -> u8 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     try {
         try {
             std.sys.Stdio.write_out(run(cmd)?)?

@@ -467,7 +467,7 @@ priv fn retype(mut a: App, mode: Mode, text: str) {
 
 /// Replays the queued edit on the stored list and shows the result, so changes made elsewhere are
 /// kept and appear on screen.
-priv fn commit(mut a: App) needs { sql.Db, std.sys.Fs } {
+priv fn commit(mut a: App) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     let .Some(p) = std.mem.take(mut a.pending) else { return }
     if moved(a) {
         give_up(mut a, p, "Not saved: $MOVED")
@@ -503,13 +503,13 @@ priv fn moved(a: App) -> bool needs { std.sys.Fs } {
 }
 
 /// One event through the loop: `on_event`, then the database.
-pub fn App.handle(mut a: App, ev: terminal.Event, raw: [u8]) -> Step needs { sql.Db, std.sys.Fs } {
+pub fn App.handle(mut a: App, ev: terminal.Event, raw: [u8]) -> Step needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     let step = a.on_event(ev, raw)
     if step is .Save { commit(mut a) }
     step
 }
 
-priv fn step(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action needs { sql.Db, std.sys.Fs } {
+priv fn step(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     match a.handle(ev, raw) {
         .Quit => .Quit,
         _ => .Redraw,
@@ -518,7 +518,7 @@ priv fn step(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action needs { sq
 
 /// Opens the full-screen view on the list in the open database at `path`; exits 1 when there is
 /// no terminal or the list cannot be read.
-pub fn run_ui(path: str) -> u8 needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+pub fn run_ui(path: str) -> u8 needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
         std.sys.Stdio.eprintln("todo ui: needs a terminal (try todo list instead)")
         return 1

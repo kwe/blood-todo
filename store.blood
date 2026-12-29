@@ -8,10 +8,6 @@ priv const EDIT_BUSY_MS: u64 = 2000
 priv const READ_BUSY_MS: u64 = 50
 /// The most frames (one changed page each) left in the `-wal` file before a commit empties it.
 priv const WAL_LIMIT_FRAMES: i64 = 2000
-/// How long emptying the `-wal` waits for the other processes. It is short on purpose, see
-/// `trim_wal`.
-priv const WAL_TRIM_WAIT_MS: u64 = 100
-
 /// The database: `$TODO_DB` if set; else next to `$TODO_FILE` if that is set, so each list keeps
 /// its own database; else `~/.todos.db`, else `todos.db` here.
 pub fn db_path() -> str needs { std.sys.Env } {
@@ -48,9 +44,11 @@ pub fn load() -> List needs { sql.Db } fails { sql.Error } {
 }
 
 /// Loads the list, lets `body` change it, and stores it if it changed, all in one write
-/// transaction. If `body` fails, nothing is stored.
+/// transaction. If `body` fails, nothing is stored. Writers take turns (see `take_turn`).
 @inline
-pub fn update<R, E>(body: |mut List| -> R from { body } fails E) -> R needs { sql.Db } fails { sql.Error, E } {
+pub fn update<R, E>(body: |mut List| -> R from { body } fails E) -> R needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, E } {
+    let turn = take_turn()?
+    defer end_turn(move turn)
     // Not `sql.tx_write`: the compiler refuses a failing `body` called from inside its block.
     let tx = sql.Db.begin(sql.TxMode.Immediate)?
     let committed = false
@@ -72,22 +70,43 @@ priv struct Checkpoint {
     priv checkpointed: i64
 }
 
-/// Keeps the `-wal` file bounded while several processes write. SQLite's own checkpoint never
-/// waits, so writers that follow each other closely keep the `-wal` from ever starting over, up
-/// to the size where every write fails. Past the limit this one locks the others out and empties
-/// it. Call after a commit: the edit is already stored, so a failure here is not reported, and the
-/// next commit tries again.
+@derive(sql.Row)
+priv struct Attached {
+    priv seq: i64
+    priv name: str
+    priv file: str
+}
+
+/// Waits for the other `todo` writers, for as long as this connection waits for a busy database,
+/// by locking `.<database>.lock` next to it. A database in memory has no file and no others.
 ///
-/// The wait is short because a bsqlite writer waiting for its turn holds a read mark, which the
-/// TRUNCATE waits for in turn. Neither moves until one gives up, and after the usual busy timeout
-/// that loses the other process's edit.
+/// SQLite's write lock alone is not enough: a bsqlite writer waiting for it holds a read mark, and
+/// a mark in use keeps the `-wal` from starting over. With several writers in line it only grew,
+/// until it reached bsqlite's size limit and every write failed.
+pub fn take_turn() -> Option<std.sys.Fs.Lock> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let files = sql"PRAGMA database_list".query_as<Attached>()?
+    if files.len() == 0 || files[0].file.is_empty() { return .None }
+    let wait = sql"PRAGMA busy_timeout".scalar<u64>()?
+    try {
+        .Some(std.sys.Fs.lock_path_within(files[0].file, std.time.millis(wait.to_i64()))?)
+    } catch {
+        std.sys.IoError { kind, .. } => fail if kind is .TimedOut { sql.Error.Busy } else { sql.Error.Connection },
+    }
+}
+
+/// Lets the next writer go.
+pub fn end_turn(move turn: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    if move turn is .Some(lock) { std.sys.Fs.Lock.release(move lock) }
+}
+
+/// Empties a `-wal` file that has grown past the limit, which SQLite's own checkpoint can fail to
+/// do while other processes keep reading. Call after a commit: the edit is already stored, so a
+/// failure here is not reported, and the next commit tries again.
 pub fn trim_wal() needs { sql.Db } {
     let .Ok(seen) = try sql"PRAGMA wal_checkpoint(PASSIVE)".query_one<Checkpoint>() else { return }
-    if seen.log <= WAL_LIMIT_FRAMES { return }
-    let .Ok(usual) = try sql"PRAGMA busy_timeout".scalar<i64>() else { return }
-    if (try sql.exec_script("PRAGMA busy_timeout = $WAL_TRIM_WAIT_MS")) is .Err(_) { return }
-    let _ = (try sql"PRAGMA wal_checkpoint(TRUNCATE)".exec()).ok()
-    let _ = (try sql.exec_script("PRAGMA busy_timeout = $usual")).ok()
+    if seen.log > WAL_LIMIT_FRAMES {
+        let _ = (try sql"PRAGMA wal_checkpoint(TRUNCATE)".exec()).ok()
+    }
 }
 
 /// What one `Edit` did to the stored list.
@@ -98,7 +117,7 @@ pub struct Applied {
 }
 
 /// Applies `edit` to the stored list.
-pub fn apply_edit(edit: Edit) -> Applied needs { sql.Db } fails { sql.Error } {
+pub fn apply_edit(edit: Edit) -> Applied needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     update<Applied, sql.Error>(|mut l: List| -> Applied {
         let before = l.clone()
         let changed = l.apply(edit.clone())
@@ -263,9 +282,23 @@ test "the -wal file is emptied even when SQLite's own checkpoint never gets to i
             let long = "x".repeat(10_000_000)
             let _ = apply_edit(.Add { text: long })?
             assert std.sys.Fs.stat("/t.db-wal")?.len == 0
+            assert sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5000
             for _ in 0..50 { let _ = apply_edit(.SetDone { id: 1, done: true })?; let _ = apply_edit(.SetDone { id: 1, done: false })? }
             assert std.sys.Fs.stat("/t.db-wal")?.len < 20_000_000
             assert load()?.tasks.len() == 1
+        }
+    }
+}
+
+test "a writer waits its turn and gives up as busy" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        provide { sql.sqlite.Open("/t.db", .{ busy_ms: 0 }) } {
+            let _ = prepare("/none.json")?
+            let other = std.sys.Fs.lock_path("/t.db")?
+            let refused = try apply_edit(.Add { text: "a" })
+            std.sys.Fs.Lock.release(move other)
+            assert refused is .Err(.Busy) && load()?.tasks.is_empty()
+            assert apply_edit(.Add { text: "a" })?.changed
         }
     }
 }

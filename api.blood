@@ -44,7 +44,7 @@ impl http.Status for StoreFailed {
 }
 
 /// The todo API. Every route answers JSON; a missing task is 404, empty text is 422, and a
-/// database that cannot be read or written is 500.
+/// database that cannot be read or written is 500. `Todos.SameFile` adds 503.
 @derive(http.Api)
 @http.Api(description: "A todo list")
 pub service Todos {
@@ -77,7 +77,7 @@ pub service Todos {
 
 /// Answers the API from the open database, reading it fresh for every request so edits made with
 /// the CLI or the full-screen view show up at once.
-pub layer Todos.Stored: Todos needs { sql.Db } {
+pub layer Todos.Stored: Todos needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     fn page() -> http.Response { web_page() }
 
     fn script() -> http.Response { web_script() }

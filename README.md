@@ -78,13 +78,13 @@ open build/Todo.app
 | `DELETE /todos/{id}` | Deletes a task | `204` |
 | `POST /todos/clear-done` | Deletes every done task | `200` `{"removed": N}` |
 
-Empty text or a body that isn't the expected JSON gets `422`; a database that cannot be read or written gets `500`.
+Empty text or a body that isn't the expected JSON gets `422`; a database that cannot be read or written gets `500`, and one that was moved or deleted gets `503`.
 
 ## Data
 
 Tasks are stored in a SQLite database: `$TODO_DB` if set. If it isn't but `$TODO_FILE` is, the database is next to that file, with `.db` in place of `.json` (or added to the name when it doesn't end in `.json`). Otherwise it is `~/.todos.db` (`todos.db` in the current directory when there is no `$HOME`). Each change is one write transaction, so two programs changing the list at once don't lose each other's edits. A file that isn't a database is reported and left as it was. The folder for the database has to exist already. If the database is moved or deleted while `todo ui` or `todo serve` is running, they stop saving and say so. Restart them.
 
-While a `todo` program has the database open, SQLite keeps two more files next to it, `todos.db-wal` and `todos.db-shm` (named after the database). The last program to close removes them. Don't delete or separate them while they exist, because the `-wal` file can hold changes that aren't in the database file yet. The same applies to copying: copy the database when no `todo` is running.
+While a `todo` program has the database open, SQLite keeps two more files next to it, `todos.db-wal` and `todos.db-shm` (named after the database). The last program to close removes them. Don't delete or separate them while they exist, because the `-wal` file can hold changes that aren't in the database file yet. A third file, `.todos.db.lock`, is how `todo` programs take turns writing. It is empty and stays; leave it there while any of them is running. A third file, `.todos.db.lock`, is how `todo` programs take turns writing. It is empty and stays; leave it there while any of them is running. The same applies to copying: copy the database when no `todo` is running.
 
 ### Upgrading from the JSON file
 
