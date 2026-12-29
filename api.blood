@@ -160,6 +160,26 @@ pub layer Todos.LocalOnly: http.App needs { http.App } {
     }
 }
 
+/// Answers 503 once the database file the server opened is no longer at its path (see `Pin`). It
+/// looks again after the request, so a write that landed in a file that has since gone is not
+/// reported as done. Wraps the derived app.
+pub layer Todos.SameFile(file: Pin): http.App needs { http.App, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !file.holds() { return gone() }
+        let response = http.App.handle(mut req)
+        if !file.holds() { return gone() }
+        response
+    }
+}
+
+priv fn gone() -> http.Response {
+    http.Response.text(503, "$MOVED\n")
+}
+
 /// Whether a request with these `Host` and `Origin` headers may reach the list (see
 /// `Todos.LocalOnly`).
 pub fn local_request_ok(host: Option<str>, origin: Option<str>) -> bool {
@@ -197,9 +217,13 @@ priv fn task_of(l: List, id: u64) -> Task fails { NoSuchTask } {
 /// Serves the API for the open database at `path` on `127.0.0.1:port` until Ctrl-C or SIGTERM;
 /// exits 1 if the list cannot be read or the port cannot be opened. The request tasks share the
 /// one database layer.
-pub fn serve_api(path: str, port: u16) -> u8 needs { sql.Db, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+pub fn serve_api(path: str, port: u16) -> u8 needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
     if (try load()) is .Err(e) {
         std.sys.Stdio.eprintln("todo: $path: ${why(e)}")
+        return 1
+    }
+    let .Some(file) = pin(path) else {
+        std.sys.Stdio.eprintln("todo: $path: $MOVED")
         return 1
     }
     try {
@@ -208,7 +232,7 @@ pub fn serve_api(path: str, port: u16) -> u8 needs { sql.Db, std.sys.Stdio, std.
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
         std.sys.Stdio.eprintln("todo: serving $path at http://127.0.0.1:$port/ (Ctrl-C stops)")
-        provide { Todos.Stored, Todos.Http.App, Todos.LocalOnly } {
+        provide { Todos.Stored, Todos.Http.App, Todos.LocalOnly, Todos.SameFile(file) } {
             http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
         }
         0

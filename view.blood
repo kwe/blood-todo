@@ -64,6 +64,8 @@ pub struct App {
     pub status: str = ""
     pub status_error: bool = false
     pub undo: Option<Removed> = .None
+    /// The database file behind `list`, checked around each save.
+    pub pin: Option<Pin> = .None
     pending: Option<Pending> = .None
 }
 
@@ -450,8 +452,12 @@ priv fn retype(mut a: App, mode: Mode, text: str) {
 
 /// Replays the queued edit on the stored list and shows the result, so changes made elsewhere are
 /// kept and appear on screen.
-priv fn commit(mut a: App) needs { sql.Db } {
+priv fn commit(mut a: App) needs { sql.Db, std.sys.Fs } {
     let .Some(p) = std.mem.take(mut a.pending) else { return }
+    if moved(a) {
+        give_up(mut a, p, "Not saved: $MOVED")
+        return
+    }
     let keep = selected_id(a)
     let done = match try apply_edit(p.edit) {
         .Ok(done) => done,
@@ -460,6 +466,11 @@ priv fn commit(mut a: App) needs { sql.Db } {
             give_up(mut a, p, "Could not $verb ${a.path}: ${why(e)}")
             return
         }
+    }
+    // The file may have gone while the edit was on its way into it.
+    if moved(a) {
+        give_up(mut a, p, "Not saved: $MOVED")
+        return
     }
     // Undo must bring back the task as it was stored, not as the screen showed it.
     if p.edit is .Remove { id } {
@@ -472,14 +483,18 @@ priv fn commit(mut a: App) needs { sql.Db } {
     show(mut a, done.list.clone(), keep)
 }
 
+priv fn moved(a: App) -> bool needs { std.sys.Fs } {
+    if a.pin is .Some(p) { !p.holds() } else { false }
+}
+
 /// One event through the loop: `on_event`, then the database.
-pub fn App.handle(mut a: App, ev: terminal.Event, raw: [u8]) -> Step needs { sql.Db } {
+pub fn App.handle(mut a: App, ev: terminal.Event, raw: [u8]) -> Step needs { sql.Db, std.sys.Fs } {
     let step = a.on_event(ev, raw)
     if step is .Save { commit(mut a) }
     step
 }
 
-priv fn step(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action needs { sql.Db } {
+priv fn step(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action needs { sql.Db, std.sys.Fs } {
     match a.handle(ev, raw) {
         .Quit => .Quit,
         _ => .Redraw,
@@ -488,7 +503,7 @@ priv fn step(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action needs { sq
 
 /// Opens the full-screen view on the list in the open database at `path`; exits 1 when there is
 /// no terminal or the list cannot be read.
-pub fn run_ui(path: str) -> u8 needs { sql.Db, std.sys.Env, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+pub fn run_ui(path: str) -> u8 needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
         std.sys.Stdio.eprintln("todo ui: needs a terminal (try todo list instead)")
         return 1
@@ -507,6 +522,7 @@ pub fn run_ui(path: str) -> u8 needs { sql.Db, std.sys.Env, std.sys.Stdio, std.o
     let inbox = std.sync.Channel.new<Msg>(16)
     defer std.sync.Channel.release(inbox)
     let app = App.new(move list, path)
+    app.pin = pin(path)
     let status = tui.run(
         mut rt, mut app, config, wake, inbox,
         { mut a, mut v => a.draw(mut v) },

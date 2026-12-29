@@ -247,11 +247,11 @@ test "the key hints fit in 80 columns" {
 
 // Below: keypresses through `App.handle`, with the file changed elsewhere in between.
 
-priv fn send(mut a: todo.App, code: u32) -> todo.Step needs { sql.Db } {
+priv fn send(mut a: todo.App, code: u32) -> todo.Step needs { sql.Db, std.sys.Fs } {
     a.handle(key(code), b"")
 }
 
-priv fn send_text(mut a: todo.App, s: str) needs { sql.Db } {
+priv fn send_text(mut a: todo.App, s: str) needs { sql.Db, std.sys.Fs } {
     for c in s.chars() {
         let _ = send(mut a, c)
     }
@@ -493,5 +493,24 @@ test "submitting unchanged text says so and keeps a rename made elsewhere" {
         assert a.status == "No change" && !a.status_error
         let l = todo.load()?
         assert l.tasks[0].text == "theirs"
+    }
+}
+
+test "an edit is not reported as saved once the database file is gone or replaced" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { sql.sqlite.Open("/t.db", .{}) } {
+            let a = opened()?
+            a.pin = todo.pin("/t.db")
+            let _ = send(mut a, ' ')
+            assert !a.status_error && stored(a)? == "a*;b;"
+            std.sys.Fs.remove("/t.db")?
+            let _ = send(mut a, ' ')
+            assert a.status == "Not saved: ${todo.MOVED}" && a.list.tasks[0].done
+            std.sys.write_text("/t.db", "another file")?
+            let _ = send(mut a, 'a')
+            send_text(mut a, "mine")
+            assert a.status == "Not saved: ${todo.MOVED}" && a.input.text() == "mine"
+            assert texts(a) == "a;b;"
+        }
     }
 }
