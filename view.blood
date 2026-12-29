@@ -276,11 +276,13 @@ priv fn typing_key(mut a: App, code: u32, mods: u8, editing: Option<u64>) -> Ste
     match a.input.handle_key(tui.KeyEvent { code, mods }) {
         .Cancel => {
             a.mode = .Browse
+            a.status = ""
             .Stay
         }
         .Submit => {
             let text = a.input.text().trim()
             a.mode = .Browse
+            a.status = ""
             a.input.clear()
             if text.is_empty() {
                 say(mut a, "Nothing saved: the text was empty")
@@ -298,8 +300,9 @@ priv fn typing_key(mut a: App, code: u32, mods: u8, editing: Option<u64>) -> Ste
                         complain(mut a, GONE)
                         return .Stay
                     }
-                    say(mut a, "Saved “${short(text, 40)}”")
-                    change(mut a, .Rename { id, text: text.clone() })
+                    let step = change(mut a, .Rename { id, text: text.clone() })
+                    say(mut a, if step is .Save { "Saved “${short(text, 40)}”" } else { "No change" })
+                    step
                 }
             }
         }
@@ -377,7 +380,11 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
                 v.span(if next > at { text[at..next] } else { " " }, .{ reverse: true })
                 v.span(text[next..], .{ foreground: th.text.foreground })
                 if text.is_empty() { v.span(" what needs doing?", .{ foreground: th.faint.foreground }) }
-                v.span("   enter saves · esc cancels", .{ foreground: th.faint.foreground })
+                if a.status_error && !a.status.is_empty() {
+                    v.span("   ${terminal.sanitize(a.status)}", .{ foreground: th.danger.foreground })
+                } else {
+                    v.span("   enter saves · esc cancels", .{ foreground: th.faint.foreground })
+                }
             }
         }
     }
@@ -427,6 +434,18 @@ priv fn give_up(mut a: App, move p: Pending, why: str) {
     }
     show(mut a, before, selected)
     complain(mut a, why)
+    // Hand typed text back so it can be saved again rather than typed again.
+    match edit {
+        .Add { text } => retype(mut a, .Adding, text),
+        .Rename { id, text } => retype(mut a, .Editing { id }, text),
+        _ => {}
+    }
+}
+
+/// Goes back to typing `text` in `mode`, keeping the status line.
+priv fn retype(mut a: App, mode: Mode, text: str) {
+    a.input.set_text(text.clone())
+    a.mode = mode
 }
 
 /// Replays the queued edit on a fresh load of the file, saves it if that changed anything, and

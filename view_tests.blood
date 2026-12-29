@@ -436,3 +436,49 @@ test "a failed save is reported and the screen does not show the edit" {
         assert a.list.tasks.is_empty()
     }
 }
+
+test "a failed add keeps the typed text so Enter can try again" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        let good = std.sys.Fs.read_text("/t.json")?
+        std.sys.write_text("/t.json", "not json")?
+        let _ = send(mut a, 'a')
+        send_text(mut a, "mine")
+        assert a.status_error && a.mode == todo.Mode.Adding && a.input.text() == "mine"
+        assert texts(a) == "a;b;"
+        let app = tui.TestApp.new<todo.Msg>(120, 10)
+        let _ = app.draw { mut v => a.draw(mut v) }
+        assert app.contains("new › mine") && app.contains("Could not read /t.json")
+        std.sys.write_text("/t.json", good)?
+        let _ = send(mut a, terminal.KEY_ENTER)
+        assert a.mode == todo.Mode.Browse && !a.status_error
+        assert stored(a)? == "a;b;mine;"
+    }
+}
+
+test "a failed rename keeps the typed text so Enter can try again" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        let good = std.sys.Fs.read_text("/t.json")?
+        std.sys.write_text("/t.json", "not json")?
+        let _ = send(mut a, 'e')
+        send_text(mut a, "2")
+        assert a.status_error && a.mode == todo.Mode.Editing { id: 1 } && a.input.text() == "a2"
+        assert texts(a) == "a;b;"
+        std.sys.write_text("/t.json", good)?
+        let _ = send(mut a, terminal.KEY_ENTER)
+        assert a.mode == todo.Mode.Browse && stored(a)? == "a2;b;"
+    }
+}
+
+test "submitting unchanged text says so and keeps a rename made elsewhere" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        elsewhere(.Rename { id: 1, text: "theirs" })?
+        let _ = send(mut a, 'e')
+        assert send(mut a, terminal.KEY_ENTER) == todo.Step.Stay
+        assert a.status == "No change" && !a.status_error
+        let l = todo.load("/t.json")?
+        assert l.tasks[0].text == "theirs"
+    }
+}
