@@ -36,10 +36,15 @@ pub fn prepare(legacy: str) -> Option<u64> needs { sql.Db, sql.sqlite.Sqlite, st
     })?
 }
 
-/// What has to hold before the database at `db` is opened: a first run can import the JSON file,
-/// since opening would create the database.
+/// What has to hold before the database at `db` is opened: its folder exists, since opening would
+/// create it, and a first run can import the JSON file, since opening would create the database.
 /// `prepare` reads the file again under the write lock.
 pub fn check_before_open(db: str, legacy: str) needs { std.sys.Fs } fails { Refused } {
+    if std.path.parent_view_in(std.path.host_flavor(), db) is .Some(folder) {
+        if !folder.is_empty() && !there(folder.clone()) {
+            fail Refused { path: db.clone(), why: "the folder $folder does not exist" }
+        }
+    }
     if !there(db) { let _ = read_legacy(legacy)? }
 }
 
@@ -183,5 +188,16 @@ test "the largest id taken still leaves room to add" {
         assert prepare("/old.json")? == .Some(1)
         assert apply_edit(.Add { text: "b" })?.list.tasks[1].id == 9007199254740992
         assert apply_edit(.Add { text: "c" })?.list.tasks[2].id == 9007199254740993
+    }
+}
+
+test "a database path in a folder that does not exist is refused" {
+    provide { std.sys.MemFs } {
+        let why = try { check_before_open("/no/such/t.db", "/old.json")?; "" } catch { Refused { why, .. } => why }
+        assert why == "the folder /no/such does not exist"
+        assert !std.sys.Fs.exists("/no")?
+        // Neither a path at the root nor a bare file name has a folder to miss.
+        check_before_open("/t.db", "/old.json")?
+        check_before_open("t.db", "/old.json")?
     }
 }
