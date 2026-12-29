@@ -244,3 +244,195 @@ test "the key hints fit in 80 columns" {
     let _ = app.draw { mut v => a.draw(mut v) }
     assert app.row(9).contains("q quit")
 }
+
+// Below: keypresses through `App.handle`, with the file changed elsewhere in between.
+
+priv fn send(mut a: todo.App, code: u32) -> todo.Step needs { std.sys.Fs } {
+    a.handle(key(code), b"")
+}
+
+priv fn send_text(mut a: todo.App, s: str) needs { std.sys.Fs } {
+    for c in s.chars() {
+        let _ = send(mut a, c)
+    }
+    let _ = send(mut a, terminal.KEY_ENTER)
+}
+
+/// An app opened on a file holding "a" and "b", ids 1 and 2.
+priv fn opened() -> todo.App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let l = todo.List.new()
+    let _ = l.add("a")
+    let _ = l.add("b")
+    todo.save(l, "/t.json")?
+    todo.App.new(todo.load("/t.json")?, "/t.json")
+}
+
+/// What the CLI would do while the view is open.
+priv fn elsewhere(edit: todo.Edit) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let l = todo.load("/t.json")?
+    assert l.apply(edit)
+    todo.save(l, "/t.json")?
+}
+
+/// The stored tasks, a `*` after the done ones; the screen must agree with the file.
+priv fn stored(a: todo.App) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let l = todo.load("/t.json")?
+    assert a.list == l
+    let out = ""
+    for t in l.tasks {
+        let mark = if t.done { "*" } else { "" }
+        out.push("${t.text}$mark;")
+    }
+    out
+}
+
+priv fn selected_text(a: todo.App) -> str {
+    if a.selected() is .Some(i) { a.list.tasks[i].text.clone() } else { "" }
+}
+
+test "toggle keeps an outside change and the cursor's task" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        let _ = send(mut a, 'j')
+        elsewhere(.Add { text: "cli" })?
+        let _ = send(mut a, ' ')
+        assert stored(a)? == "a;b*;cli;"
+        assert selected_text(a) == "b"
+    }
+}
+
+test "add keeps an outside change and selects the new task" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        elsewhere(.Add { text: "cli" })?
+        let _ = send(mut a, 'a')
+        send_text(mut a, "mine")
+        assert stored(a)? == "a;b;cli;mine;"
+        assert selected_text(a) == "mine"
+        assert a.list.tasks[3].id == 4
+    }
+}
+
+test "rename keeps an outside change" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        let _ = send(mut a, 'e')
+        elsewhere(.SetDone { id: 1, done: true })?
+        elsewhere(.Add { text: "cli" })?
+        send_text(mut a, "2")
+        assert stored(a)? == "a2*;b;cli;"
+    }
+}
+
+test "submitting unchanged text does not overwrite an outside rename" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        let _ = send(mut a, 'e')
+        elsewhere(.Rename { id: 1, text: "cli" })?
+        let _ = send(mut a, terminal.KEY_ENTER)
+        assert todo.load("/t.json")?.tasks[0].text == "cli"
+    }
+}
+
+test "reorder keeps an outside change" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        elsewhere(.Add { text: "cli" })?
+        let _ = send(mut a, 'J')
+        assert stored(a)? == "b;a;cli;"
+        assert selected_text(a) == "a"
+    }
+}
+
+test "delete and undo keep outside changes, including to the deleted task" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        elsewhere(.Rename { id: 1, text: "renamed" })?
+        elsewhere(.Add { text: "cli" })?
+        let _ = send(mut a, 'd')
+        assert stored(a)? == "b;cli;"
+        elsewhere(.Add { text: "later" })?
+        let _ = send(mut a, 'u')
+        assert stored(a)? == "renamed;b;cli;later;"
+        assert selected_text(a) == "renamed"
+    }
+}
+
+test "clear done keeps outside changes and counts what the file had" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        let _ = send(mut a, ' ')
+        elsewhere(.SetDone { id: 2, done: true })?
+        elsewhere(.Add { text: "cli" })?
+        let _ = send(mut a, 'c')
+        assert stored(a)? == "cli;"
+        assert a.status == "Cleared 2 done tasks"
+    }
+}
+
+test "toggle of a task deleted elsewhere does not bring it back" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        elsewhere(.Remove { id: 1 })?
+        let before = std.sys.Fs.read_text("/t.json")?
+        let _ = send(mut a, ' ')
+        assert std.sys.Fs.read_text("/t.json")? == before
+        assert stored(a)? == "b;"
+        assert a.status_error && a.status == "That task is gone; nothing saved"
+        assert selected_text(a) == "b"
+    }
+}
+
+test "delete of a task deleted elsewhere offers no undo" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        elsewhere(.Remove { id: 1 })?
+        let _ = send(mut a, 'd')
+        assert a.status_error
+        assert send(mut a, 'u') == todo.Step.Stay
+        assert stored(a)? == "b;"
+    }
+}
+
+test "a corrupt file is left alone and the screen does not show the edit" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        std.sys.write_text("/t.json", "not json")?
+        let edits: Vec<u32> = [' ', 'd', 'J']
+        for c in edits {
+            let _ = send(mut a, c)
+            assert a.status_error && a.status.starts_with("Could not read /t.json: ")
+        }
+        let _ = send(mut a, 'a')
+        send_text(mut a, "mine")
+        assert a.status_error
+        assert std.sys.Fs.read_text("/t.json")? == "not json"
+        assert texts(a) == "a;b;" && !a.list.tasks[0].done
+        assert selected_text(a) == "a"
+        assert send(mut a, 'u') == todo.Step.Stay
+    }
+}
+
+test "an undo that cannot be saved can be tried again" {
+    provide { std.sys.MemFs } {
+        let a = opened()?
+        let _ = send(mut a, 'd')
+        let good = std.sys.Fs.read_text("/t.json")?
+        std.sys.write_text("/t.json", "not json")?
+        let _ = send(mut a, 'u')
+        assert a.status_error && texts(a) == "b;"
+        std.sys.write_text("/t.json", good)?
+        let _ = send(mut a, 'u')
+        assert stored(a)? == "a;b;"
+    }
+}
+
+test "a failed save is reported and the screen does not show the edit" {
+    provide { std.sys.MemFs } {
+        let a = todo.App.new(todo.List.new(), "/no/such/dir/t.json")
+        let _ = send(mut a, 'a')
+        send_text(mut a, "mine")
+        assert a.status_error && a.status.starts_with("Could not save /no/such/dir/t.json: ")
+        assert a.list.tasks.is_empty()
+    }
+}

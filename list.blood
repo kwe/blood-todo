@@ -16,6 +16,21 @@ pub struct List {
     pub tasks: Vec<Task> = []
 }
 
+/// One change to the list, naming tasks by id. The terminal view and the desktop window apply it
+/// to a fresh load of the file, so changes made elsewhere survive.
+pub enum Edit {
+    Add { text: str },
+    /// Carries the wanted state, so a task already changed elsewhere is not flipped back.
+    SetDone { id: u64, done: bool },
+    Rename { id: u64, text: str },
+    Remove { id: u64 },
+    /// Puts a removed task back at index `at` of the list.
+    Restore { at: u64, task: Task },
+    /// Swaps the places of two tasks.
+    Swap { a: u64, b: u64 },
+    ClearDone,
+}
+
 /// No task has this id.
 @derive(Copy, Show)
 pub struct NoSuchTask {
@@ -69,6 +84,65 @@ pub fn List.clear_done(mut l: List) -> u64 {
     let before = l.tasks.len()
     l.tasks.retain { t => !t.done }
     before - l.tasks.len()
+}
+
+/// Where task `id` is in `l.tasks`.
+pub fn List.index_of(l: List, id: u64) -> Option<u64> {
+    for i in 0..l.tasks.len() {
+        if l.tasks[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Applies `edit` and returns whether the list changed. A missing id, blank text, or restoring a
+/// task that is already there changes nothing.
+pub fn List.apply(mut l: List, edit: Edit) -> bool {
+    match edit {
+        .Add { text } => {
+            let text = text.trim()
+            if text.is_empty() { return false }
+            let _ = l.add(text)
+            true
+        }
+        .SetDone { id, done } => {
+            let .Some(i) = l.index_of(id) else { return false }
+            if l.tasks[i].done == done { return false }
+            l.tasks[i].done = done
+            true
+        }
+        .Rename { id, text } => {
+            let text = text.trim()
+            let .Some(i) = l.index_of(id) else { return false }
+            if text.is_empty() || l.tasks[i].text == text { return false }
+            l.tasks[i].text = text.clone()
+            true
+        }
+        .Remove { id } => {
+            let before = l.tasks.len()
+            l.tasks.retain { t => t.id != id }
+            l.tasks.len() < before
+        }
+        .Restore { at, task } => {
+            if l.index_of(task.id) is .Some(_) { return false }
+            let at = std.num.min(at, l.tasks.len())
+            if at == l.tasks.len() {
+                l.tasks.push(task.clone())
+            } else {
+                try { l.tasks.insert(at, task.clone())? } catch { NotFound { .. } => return false }
+            }
+            // The file may have been recreated since the task was removed.
+            l.next_id = std.num.max(l.next_id, task.id + 1)
+            true
+        }
+        .Swap { a, b } => {
+            let .Some(i) = l.index_of(a) else { return false }
+            let .Some(j) = l.index_of(b) else { return false }
+            if i == j { return false }
+            l.tasks.swap(i, j)
+            true
+        }
+        .ClearDone => l.clear_done() > 0,
+    }
 }
 
 /// How many tasks are not done yet.
@@ -189,4 +263,79 @@ test "rename changes only the text" {
     assert l.tasks[0].text == "oat milk" && l.tasks[0].id == id
     let missing = try { l.rename(5, "x")?; 0 } catch { NoSuchTask { id } => id }
     assert missing == 5
+}
+
+/// The list "a, b (done), c" with ids 1 to 3.
+priv fn abc() -> List {
+    let l = List.new()
+    let _ = l.add("a")
+    let _ = l.add("b")
+    let _ = l.add("c")
+    let _ = l.apply(.SetDone { id: 2, done: true })
+    l
+}
+
+test "apply adds trimmed text and ignores blank text" {
+    let l = abc()
+    assert !l.apply(.Add { text: "   " })
+    assert l == abc()
+    assert l.apply(.Add { text: "  d " })
+    assert l.tasks[3] == Task { id: 4, text: "d" }
+}
+
+test "apply changes done and text only when they differ" {
+    let l = abc()
+    assert !l.apply(.SetDone { id: 2, done: true })
+    assert !l.apply(.Rename { id: 1, text: "a" })
+    assert !l.apply(.Rename { id: 1, text: "  " })
+    assert l == abc()
+    assert l.apply(.SetDone { id: 2, done: false })
+    assert !l.tasks[1].done
+    assert l.apply(.Rename { id: 1, text: "A" })
+    assert l.tasks[0].text == "A"
+}
+
+test "apply removes and clears done" {
+    let l = abc()
+    assert l.apply(.Remove { id: 1 })
+    assert l.tasks.len() == 2 && l.tasks[0].id == 2
+    assert l.apply(.ClearDone)
+    assert l.tasks.len() == 1 && l.tasks[0].id == 3
+    assert !l.apply(.ClearDone)
+}
+
+test "apply ignores a missing id" {
+    let l = abc()
+    assert !l.apply(.SetDone { id: 9, done: true })
+    assert !l.apply(.Rename { id: 9, text: "x" })
+    assert !l.apply(.Remove { id: 9 })
+    assert !l.apply(.Swap { a: 1, b: 9 })
+    assert !l.apply(.Swap { a: 9, b: 1 })
+    assert !l.apply(.Swap { a: 1, b: 1 })
+    assert l == abc()
+}
+
+test "apply swaps two tasks by id" {
+    let l = abc()
+    assert l.apply(.Swap { a: 3, b: 1 })
+    assert l.tasks[0].id == 3 && l.tasks[1].id == 2 && l.tasks[2].id == 1
+}
+
+test "apply restores a task at its place, clamped, once" {
+    let l = abc()
+    let task = l.tasks[0].clone()
+    assert !l.apply(.Restore { at: 2, task: task.clone() })
+    assert l == abc()
+    assert l.apply(.Remove { id: 1 })
+    assert l.apply(.Restore { at: 0, task: task.clone() })
+    assert l == abc()
+    assert l.apply(.Remove { id: 1 })
+    assert l.apply(.Restore { at: 99, task })
+    assert l.tasks[2].id == 1 && l.next_id == 4
+}
+
+test "a restored task's id is not handed out again" {
+    let l = List.new()
+    assert l.apply(.Restore { at: 0, task: Task { id: 5, text: "back" } })
+    assert l.add("new") == 6
 }

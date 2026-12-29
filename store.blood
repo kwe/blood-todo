@@ -61,6 +61,17 @@ test "a corrupt file fails instead of loading empty" {
     }
 }
 
+/// The list at `path`, or why it could not be read, worded to follow the path in a message.
+pub fn load_or_why(path: str) -> Result<List, str> needs { std.sys.Fs } {
+    try {
+        .Ok(load(path)?)
+    } catch {
+        std.json.Bad { at, expected, .. } => .Err("it is not a todo file (at byte $at, expected $expected)"),
+        std.Malformed { .. } => .Err("it is not valid UTF-8"),
+        std.sys.IoError { kind, .. } => .Err("${kind.message()}"),
+    }
+}
+
 /// The list at `path`, or `.None` after telling the user on stderr why it could not be read.
 pub fn open_list(path: str) -> Option<List> needs { std.sys.Fs, std.sys.Stdio } {
     try {

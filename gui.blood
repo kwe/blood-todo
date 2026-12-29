@@ -21,14 +21,6 @@ pub struct GuiState {
     wants_focus: bool = true
 }
 
-/// One change to the stored list.
-pub enum GuiEdit {
-    Add { text: str },
-    SetDone { id: u64, done: bool },
-    Remove { id: u64 },
-    ClearDone,
-}
-
 /// Everything that can happen in the window.
 pub enum GuiMsg {
     Draft { text: str },
@@ -42,32 +34,12 @@ pub enum GuiMsg {
     Focus,
 }
 
-/// Applies `edit` to `l` and returns whether it changed anything. An id that is gone changes
-/// nothing.
-pub fn gui_apply(mut l: List, edit: GuiEdit) -> bool {
-    try {
-        match edit {
-            .Add { text } => {
-                let text = text.trim()
-                if text.is_empty() { return false }
-                let _ = l.add(text)
-            }
-            .SetDone { id, done } => l.mark(id, done)?,
-            .Remove { id } => l.remove(id)?,
-            .ClearDone => return l.clear_done() > 0,
-        }
-        true
-    } catch {
-        NoSuchTask { .. } => false
-    }
-}
-
 /// Loads the file, applies `edit`, saves, and shows the result. Returns whether the file now
 /// reflects the edit; on failure `s.read_error` or `s.write_error` says why and the file is left as it was.
-priv fn gui_commit(mut s: GuiState, edit: GuiEdit) -> bool needs { std.sys.Fs } {
+priv fn gui_commit(mut s: GuiState, edit: Edit) -> bool needs { std.sys.Fs } {
     if !gui_reload(mut s) { return false }
     let next = s.list.clone()
-    if !gui_apply(mut next, edit) {
+    if !next.apply(edit) {
         return true
     }
     try {
@@ -85,20 +57,17 @@ priv fn gui_commit(mut s: GuiState, edit: GuiEdit) -> bool needs { std.sys.Fs } 
 
 /// Reads the file again. The draft is left alone.
 priv fn gui_reload(mut s: GuiState) -> bool needs { std.sys.Fs } {
-    let failure = try {
-        s.list = load(s.path)?
-        ""
-    } catch {
-        std.json.Bad { at, expected, .. } => "it is not a todo file (at byte $at, expected $expected)",
-        std.Malformed { .. } => "it is not valid UTF-8",
-        std.sys.IoError { kind, .. } => "${kind.message()}",
+    match load_or_why(s.path) {
+        .Ok(list) => {
+            s.list = list
+            s.read_error = .None
+            true
+        }
+        .Err(why) => {
+            s.read_error = .Some("Couldn't read ${s.path}: $why")
+            false
+        }
     }
-    if !failure.is_empty() {
-        s.read_error = .Some("Couldn't read ${s.path}: $failure")
-        return false
-    }
-    s.read_error = .None
-    true
 }
 
 /// The key path of the text field, for giving it focus.
