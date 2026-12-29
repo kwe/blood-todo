@@ -57,20 +57,17 @@ priv fn gui_commit(mut s: GuiState, edit: Edit) -> bool needs { std.sys.Fs } {
 
 /// Reads the file again. The draft is left alone.
 priv fn gui_reload(mut s: GuiState) -> bool needs { std.sys.Fs } {
-    let failure = try {
-        s.list = load(s.path)?
-        ""
-    } catch {
-        std.json.Bad { at, expected, .. } => "it is not a todo file (at byte $at, expected $expected)",
-        std.Malformed { .. } => "it is not valid UTF-8",
-        std.sys.IoError { kind, .. } => "${kind.message()}",
+    match load_or_why(s.path) {
+        .Ok(list) => {
+            s.list = list
+            s.read_error = .None
+            true
+        }
+        .Err(why) => {
+            s.read_error = .Some("Couldn't read ${s.path}: $why")
+            false
+        }
     }
-    if !failure.is_empty() {
-        s.read_error = .Some("Couldn't read ${s.path}: $failure")
-        return false
-    }
-    s.read_error = .None
-    true
 }
 
 /// The key path of the text field, for giving it focus.
