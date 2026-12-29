@@ -6,6 +6,11 @@ namespace todo
 priv const EDIT_BUSY_MS: u64 = 2000
 /// The window re-reads every second on its UI thread, so a read gives up at once and tries later.
 priv const READ_BUSY_MS: u64 = 50
+/// The most frames (one changed page each) left in the `-wal` file before a commit empties it.
+priv const WAL_LIMIT_FRAMES: i64 = 2000
+/// How long emptying the `-wal` waits for the other processes. It is short on purpose, see
+/// `trim_wal`.
+priv const WAL_TRIM_WAIT_MS: u64 = 100
 
 /// The database: `$TODO_DB` if set; else next to `$TODO_FILE` if that is set, so each list keeps
 /// its own database; else `~/.todos.db`, else `todos.db` here.
@@ -56,7 +61,33 @@ pub fn update<R, E>(body: |mut List| -> R from { body } fails E) -> R needs { sq
     if l != before { provide { sql.InTx(tx) } { write_list(l)? } }
     sql.Db.commit(tx)?
     committed = true
+    trim_wal()
     out
+}
+
+@derive(Copy, sql.Row)
+priv struct Checkpoint {
+    priv busy: i64
+    priv log: i64
+    priv checkpointed: i64
+}
+
+/// Keeps the `-wal` file bounded while several processes write. SQLite's own checkpoint never
+/// waits, so writers that follow each other closely keep the `-wal` from ever starting over, up
+/// to the size where every write fails. Past the limit this one locks the others out and empties
+/// it. Call after a commit: the edit is already stored, so a failure here is not reported, and the
+/// next commit tries again.
+///
+/// The wait is short because a bsqlite writer waiting for its turn holds a read mark, which the
+/// TRUNCATE waits for in turn. Neither moves until one gives up, and after the usual busy timeout
+/// that loses the other process's edit.
+pub fn trim_wal() needs { sql.Db } {
+    let .Ok(seen) = try sql"PRAGMA wal_checkpoint(PASSIVE)".query_one<Checkpoint>() else { return }
+    if seen.log <= WAL_LIMIT_FRAMES { return }
+    let .Ok(usual) = try sql"PRAGMA busy_timeout".scalar<i64>() else { return }
+    if (try sql.exec_script("PRAGMA busy_timeout = $WAL_TRIM_WAIT_MS")) is .Err(_) { return }
+    let _ = (try sql"PRAGMA wal_checkpoint(TRUNCATE)".exec()).ok()
+    let _ = (try sql.exec_script("PRAGMA busy_timeout = $usual")).ok()
 }
 
 /// What one `Edit` did to the stored list.
@@ -94,7 +125,8 @@ fn write_list(l: List) needs { sql.Db } fails { sql.Error } {
 /// `e` in words that follow the database's path in a message.
 pub fn why(e: sql.Error) -> str {
     match e {
-        .Internal => "it is not a SQLite database, or it is damaged or the disk is full",
+        // SQLite reports a damaged file, a full disk and a `-wal` at its size limit alike.
+        .Internal => "SQLite could not use it: the disk or its -wal file may be full, or it is damaged or not a database",
         .Connection => "it cannot be opened (check the path and its permissions)",
         .Busy => "another todo is using it; try again",
         .Timeout => "another todo is using it; try again",
@@ -217,6 +249,23 @@ test "a stored list keeps its order, its done flags and its next id across opens
             assert load()? == written
             assert written.render(true) == "  3 [ ] c'; --\n  2 [x] b\n  4 [ ] d\n\n2 open tasks, 1 done\n"
             assert written.next_id == 5
+        }
+    }
+}
+
+test "the -wal file is emptied even when SQLite's own checkpoint never gets to it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { sql.sqlite.Open("/t.db", .{}) } {
+            let _ = prepare("/none.json")?
+            // Stands for writers that never leave the automatic checkpoint a quiet moment.
+            sql.sqlite.Sqlite.pragma_exec("wal_autocheckpoint = 0")?
+            // About 2500 pages, so one write alone is past the limit.
+            let long = "x".repeat(10_000_000)
+            let _ = apply_edit(.Add { text: long })?
+            assert std.sys.Fs.stat("/t.db-wal")?.len == 0
+            for _ in 0..50 { let _ = apply_edit(.SetDone { id: 1, done: true })?; let _ = apply_edit(.SetDone { id: 1, done: false })? }
+            assert std.sys.Fs.stat("/t.db-wal")?.len < 20_000_000
+            assert load()?.tasks.len() == 1
         }
     }
 }
