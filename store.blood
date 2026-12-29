@@ -8,6 +8,7 @@ priv const EDIT_BUSY_MS: u64 = 2000
 priv const READ_BUSY_MS: u64 = 50
 /// The most frames (one changed page each) left in the `-wal` file before a commit empties it.
 priv const WAL_LIMIT_FRAMES: i64 = 2000
+
 /// The database: `$TODO_DB` if set; else next to `$TODO_FILE` if that is set, so each list keeps
 /// its own database; else `~/.todos.db`, else `todos.db` here.
 pub fn db_path() -> str needs { std.sys.Env } {
@@ -83,7 +84,7 @@ priv struct Attached {
 /// SQLite's write lock alone is not enough: a bsqlite writer waiting for it holds a read mark, and
 /// a mark in use keeps the `-wal` from starting over. With several writers in line it only grew,
 /// until it reached bsqlite's size limit and every write failed.
-pub fn take_turn() -> Option<std.sys.Fs.Lock> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+priv fn take_turn() -> Option<std.sys.Fs.Lock> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     let files = sql"PRAGMA database_list".query_as<Attached>()?
     if files.len() == 0 || files[0].file.is_empty() { return .None }
     let wait = sql"PRAGMA busy_timeout".scalar<u64>()?
@@ -95,14 +96,14 @@ pub fn take_turn() -> Option<std.sys.Fs.Lock> needs { sql.Db, std.sys.Fs, std.sy
 }
 
 /// Lets the next writer go.
-pub fn end_turn(move turn: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+priv fn end_turn(move turn: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
     if move turn is .Some(lock) { std.sys.Fs.Lock.release(move lock) }
 }
 
 /// Empties a `-wal` file that has grown past the limit, which SQLite's own checkpoint can fail to
 /// do while other processes keep reading. Call after a commit: the edit is already stored, so a
 /// failure here is not reported, and the next commit tries again.
-pub fn trim_wal() needs { sql.Db } {
+priv fn trim_wal() needs { sql.Db } {
     let .Ok(seen) = try sql"PRAGMA wal_checkpoint(PASSIVE)".query_one<Checkpoint>() else { return }
     if seen.log > WAL_LIMIT_FRAMES {
         let _ = (try sql"PRAGMA wal_checkpoint(TRUNCATE)".exec()).ok()
@@ -276,7 +277,7 @@ test "the -wal file is emptied even when SQLite's own checkpoint never gets to i
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         provide { sql.sqlite.Open("/t.db", .{}) } {
             let _ = prepare("/none.json")?
-            // Stands for writers that never leave the automatic checkpoint a quiet moment.
+            // Stands for an automatic checkpoint that never finishes.
             sql.sqlite.Sqlite.pragma_exec("wal_autocheckpoint = 0")?
             // About 2500 pages, so one write alone is past the limit.
             let long = "x".repeat(10_000_000)
