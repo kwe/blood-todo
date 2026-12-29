@@ -514,3 +514,48 @@ test "an edit is not reported as saved once the database file is gone or replace
         }
     }
 }
+
+/// Every row on the screen run together with the spaces taken out, so wrapping does not matter.
+priv fn screen_letters(app: tui.TestApp<todo.Msg>) -> str {
+    let out = ""
+    for i in 0..24 { out.push(app.row(i).replace(" ", "")) }
+    out
+}
+
+test "an error is shown whole at 80x24 however long the path is" {
+    let path = "/Users/someone/Library/Mobile Documents/com~apple~CloudDocs/projects/a-rather-long-folder-name/and-another-one/todos.db"
+    let errors: Vec<sql.Error> = [
+        .Connection, .Busy, .Timeout, .UniqueViolation, .ForeignKeyViolation, .Constraint,
+        .Syntax { at: 1234567 }, .NotFound, .Decode, .Transaction, .MigrationMismatch { version: 12 },
+        .Usage, .Internal,
+    ]
+    let messages: Vec<str> = ["Not saved: ${todo.MOVED}"]
+    for e in errors { messages.push("Could not save $path: ${todo.why(e)}") }
+    for message in messages {
+        for mode in [todo.Mode.Browse, todo.Mode.Adding] {
+            let a = three()
+            a.status = message.clone()
+            a.status_error = true
+            a.mode = mode
+            let app = tui.TestApp.new<todo.Msg>(80, 24)
+            let _ = app.draw { mut v => a.draw(mut v) }
+            assert screen_letters(app).contains(message.replace(" ", ""))
+            assert app.contains("buy milk")
+        }
+    }
+}
+
+test "the selected task stays on screen while an error takes several rows" {
+    let l = todo.List.new()
+    for i in 0..40 { let _ = l.add("task $i") }
+    let a = todo.App.new(move l, "/t.db")
+    a.status = "Could not save /${"long-folder/".repeat(20)}todos.db: ${todo.why(sql.Error.Internal)}"
+    a.status_error = true
+    let app = tui.TestApp.new<todo.Msg>(80, 24)
+    let _ = app.draw { mut v => a.draw(mut v) }
+    let _ = press(mut a, terminal.KEY_END)
+    a.status = "Could not save /${"long-folder/".repeat(20)}todos.db: ${todo.why(sql.Error.Internal)}"
+    a.status_error = true
+    let _ = app.draw { mut v => a.draw(mut v) }
+    assert app.contains("task 39") && a.page < 20
+}

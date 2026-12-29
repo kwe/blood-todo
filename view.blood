@@ -312,12 +312,29 @@ priv fn typing_key(mut a: App, code: u32, mods: u8, editing: Option<u64>) -> Ste
     }
 }
 
+/// `text` cut into lines at most `width` columns wide, breaking between words where it can.
+priv fn wrap(text: str, width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let _: () = loop (start: u64 = 0) {
+        if start >= text.len() { break }
+        let at = ui.tokens.wrap_break(text, start, text.len(), width)
+        lines.push(text[start..at.end].clone())
+        continue(at.next)
+    }
+    lines
+}
+
 /// Describes the screen: a title with counts, the rows, and a footer that shows the text being
-/// typed, the last message, or the keys.
+/// typed, the last message, or the keys. An error takes as many rows as it needs to be read whole.
 pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
     let th = v.theme()
     let h = v.height().to_u64()
-    a.page = if h > LIST_TOP + FOOTER_ROWS { h - LIST_TOP - FOOTER_ROWS } else { 1 }
+    let width = std.num.max(v.width().to_u64(), 3) - 2
+    let error: Vec<str> = if a.status_error { wrap(terminal.sanitize(a.status), width) } else { [] }
+    // In `Browse` the error replaces the key hints; while typing it goes above the text.
+    let extra = if a.mode is .Browse { std.num.max(error.len(), 1) - 1 } else { error.len() }
+    let footer = FOOTER_ROWS + extra
+    a.page = if h > LIST_TOP + footer { h - LIST_TOP - footer } else { 1 }
     settle(mut a)
     let rows = a.visible()
     let open = a.list.open_count()
@@ -354,10 +371,12 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
             }
         }
         v.divider(.{ foreground: th.border })
+        for line in error { v.text_untrusted(" $line", .{ width: .Fill, foreground: th.danger.foreground }) }
         if a.mode is .Browse {
-            if !a.status.is_empty() {
-                let ink = if a.status_error { th.danger.foreground } else { th.ok.foreground }
-                v.text_untrusted(" ${a.status}", .{ width: .Fill, foreground: ink })
+            if !error.is_empty() {
+                // Shown above.
+            } else if !a.status.is_empty() {
+                v.text_untrusted(" ${a.status}", .{ width: .Fill, foreground: th.ok.foreground })
             } else {
                 v.rich(.{ width: .Fill }) { mut v =>
                     hint(mut v, th, "a", "add")
@@ -382,11 +401,7 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
                 v.span(if next > at { text[at..next] } else { " " }, .{ reverse: true })
                 v.span(text[next..], .{ foreground: th.text.foreground })
                 if text.is_empty() { v.span(" what needs doing?", .{ foreground: th.faint.foreground }) }
-                if a.status_error && !a.status.is_empty() {
-                    v.span("   ${terminal.sanitize(a.status)}", .{ foreground: th.danger.foreground })
-                } else {
-                    v.span("   enter saves · esc cancels", .{ foreground: th.faint.foreground })
-                }
+                v.span("   enter saves · esc cancels", .{ foreground: th.faint.foreground })
             }
         }
     }
