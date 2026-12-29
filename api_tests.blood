@@ -1,5 +1,5 @@
 /// Drives the API in memory: requests go straight to the app with no socket, and the data file
-/// lives in `std.sys.MemFs`.
+/// is an in-memory one.
 namespace todo.api_tests
 
 /// The body of `r` as text.
@@ -12,7 +12,8 @@ priv fn body_of(r: http.Response) -> str {
 }
 
 test "add, get, change and list through the typed client" {
-    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App, http.Call.Loopback } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, todo.Todos.Stored, todo.Todos.Http.App, http.Call.Loopback } {
+        let _ = todo.prepare("/none.json")?
         let api = todo.Todos.Http.Client { base: "http://local" }
         let milk = api.add(todo.Task.Draft { text: "  buy milk " })?
         assert milk == todo.Task { id: 1, text: "buy milk" }
@@ -28,18 +29,20 @@ test "add, get, change and list through the typed client" {
     }
 }
 
-test "the API writes the same file the CLI reads" {
-    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App, http.Call.Loopback } {
+test "the API writes the same database the CLI reads" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, todo.Todos.Stored, todo.Todos.Http.App, http.Call.Loopback } {
+        let _ = todo.prepare("/none.json")?
         let api = todo.Todos.Http.Client { base: "http://local" }
         let _ = api.add(todo.Task.Draft { text: "from the api" })?
-        assert todo.run(todo.Cmd.List { all: true }, "/t.json")? == "  1 [ ] from the api\n\n1 open task, 0 done\n"
-        let _ = todo.run(todo.Cmd.Add { words: ["from", "the", "cli"] }, "/t.json")?
+        assert todo.run(todo.Cmd.List { all: true })? == "  1 [ ] from the api\n\n1 open task, 0 done\n"
+        let _ = todo.run(todo.Cmd.Add { words: ["from", "the", "cli"] })?
         assert api.get(2)?.text == "from the cli"
     }
 }
 
 test "remove and clear-done" {
-    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App, http.Call.Loopback } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, todo.Todos.Stored, todo.Todos.Http.App, http.Call.Loopback } {
+        let _ = todo.prepare("/none.json")?
         let api = todo.Todos.Http.Client { base: "http://local" }
         let _ = api.add(todo.Task.Draft { text: "a" })?
         let _ = api.add(todo.Task.Draft { text: "b" })?
@@ -54,7 +57,8 @@ test "remove and clear-done" {
 }
 
 test "statuses on the wire" {
-    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, todo.Todos.Stored, todo.Todos.Http.App } {
+        let _ = todo.prepare("/none.json")?
         let empty = http.call(.Get, "/todos")
         assert empty.status == 200 && body_of(empty) == "[]"
         let made = http.call(.Post, "/todos", "Content-Type: application/json\r\n", r#"{"text": "walk"}"#)
@@ -72,31 +76,38 @@ test "statuses on the wire" {
 }
 
 test "bad bodies are refused and change nothing" {
-    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, todo.Todos.Stored, todo.Todos.Http.App } {
+        let _ = todo.prepare("/none.json")?
         let json = "Content-Type: application/json\r\n"
         assert http.call(.Post, "/todos", json, r#"{"text": "   "}"#).status == 422
         assert http.call(.Post, "/todos", json, "not json").status == 422
         assert http.call(.Post, "/todos", json, r#"{"title": "x"}"#).status == 422
-        assert !std.sys.Fs.exists("/t.json")?
+        assert todo.load()?.tasks.is_empty()
         assert http.call(.Post, "/todos", json, r#"{"text": "keep"}"#).status == 201
-        let before = std.sys.Fs.read_text("/t.json")?
+        let before = todo.load()?
         assert http.call(.Patch, "/todos/1", json, r#"{"text": ""}"#).status == 422
-        assert std.sys.Fs.read_text("/t.json")? == before
+        assert todo.load()? == before
     }
 }
 
-test "a corrupt data file is a 500 and is left alone" {
-    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App } {
-        std.sys.write_text("/t.json", "{broken")?
-        assert http.call(.Get, "/todos").status == 500
+test "a database that cannot be read is a 500 and is left alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, todo.Todos.Stored, todo.Todos.Http.App } {
+        let _ = todo.prepare("/none.json")?
         let json = "Content-Type: application/json\r\n"
+        assert http.call(.Post, "/todos", json, r#"{"text": "keep"}"#).status == 201
+        let before = todo.load()?
+        sql.exec_script("ALTER TABLE tasks RENAME TO hidden")?
+        assert http.call(.Get, "/todos").status == 500
         assert http.call(.Post, "/todos", json, r#"{"text": "x"}"#).status == 500
-        assert std.sys.Fs.read_text("/t.json")? == "{broken"
+        assert http.call(.Delete, "/todos/1").status == 500
+        sql.exec_script("ALTER TABLE hidden RENAME TO tasks")?
+        assert todo.load()? == before
     }
 }
 
 test "the web page and its script are served with a strict policy" {
-    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, todo.Todos.Stored, todo.Todos.Http.App } {
+        let _ = todo.prepare("/none.json")?
         let page = http.call(.Get, "/")
         assert page.status == 200
         assert page.content_type.starts_with("text/html")
@@ -133,12 +144,13 @@ test "only same-origin requests to a loopback name are let through" {
 }
 
 test "the wrapped app refuses cross-site writes" {
-    provide { std.sys.MemFs, todo.Todos.File("/t.json"), todo.Todos.Http.App, todo.Todos.LocalOnly } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, todo.Todos.Stored, todo.Todos.Http.App, todo.Todos.LocalOnly } {
+        let _ = todo.prepare("/none.json")?
         let evil = "Host: 127.0.0.1:8080\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\n"
         assert http.call(.Post, "/todos", evil, r#"{"text": "planted"}"#).status == 403
         assert http.call(.Post, "/todos/clear-done", evil).status == 403
         assert http.call(.Get, "/todos", "Host: evil.example:8080\r\n").status == 403
-        assert !std.sys.Fs.exists("/t.json")?
+        assert todo.load()?.tasks.is_empty()
         let own = "Host: 127.0.0.1:8080\r\nOrigin: http://127.0.0.1:8080\r\nContent-Type: application/json\r\n"
         assert http.call(.Post, "/todos", own, r#"{"text": "mine"}"#).status == 201
         assert http.call(.Get, "/", "Host: localhost:8080\r\n").status == 200

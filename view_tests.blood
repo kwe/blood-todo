@@ -22,7 +22,7 @@ priv fn three() -> todo.App {
     let b = l.add("call mom")
     let _ = l.add("walk dog")
     let _ = try l.mark(b, true)
-    todo.App.new(move l, "/t.json")
+    todo.App.new(move l, "/t.db")
 }
 
 priv fn texts(a: todo.App) -> str {
@@ -32,7 +32,7 @@ priv fn texts(a: todo.App) -> str {
 }
 
 test "every key on an empty list is safe" {
-    let a = todo.App.new(todo.List.new(), "/t.json")
+    let a = todo.App.new(todo.List.new(), "/t.db")
     let codes: Vec<u32> = [
         terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_PAGE_UP, terminal.KEY_PAGE_DOWN,
         terminal.KEY_HOME, terminal.KEY_END, terminal.KEY_ENTER, terminal.KEY_DELETE,
@@ -217,7 +217,7 @@ test "the screen shows counts, tasks and keys" {
 }
 
 test "an empty list says how to start" {
-    let a = todo.App.new(todo.List.new(), "/t.json")
+    let a = todo.App.new(todo.List.new(), "/t.db")
     let app = tui.TestApp.new<todo.Msg>(80, 10)
     let _ = app.draw { mut v => a.draw(mut v) }
     assert app.contains("Press a to add a task")
@@ -226,7 +226,7 @@ test "an empty list says how to start" {
 test "a long list scrolls to keep the cursor on screen" {
     let l = todo.List.new()
     for i in 1..=30u64 { let _ = l.add("task $i") }
-    let a = todo.App.new(move l, "/t.json")
+    let a = todo.App.new(move l, "/t.db")
     let app = tui.TestApp.new<todo.Msg>(60, 10)
     let _ = app.draw { mut v => a.draw(mut v) }
     assert a.page == 6
@@ -247,36 +247,33 @@ test "the key hints fit in 80 columns" {
 
 // Below: keypresses through `App.handle`, with the file changed elsewhere in between.
 
-priv fn send(mut a: todo.App, code: u32) -> todo.Step needs { std.sys.Fs } {
+priv fn send(mut a: todo.App, code: u32) -> todo.Step needs { sql.Db } {
     a.handle(key(code), b"")
 }
 
-priv fn send_text(mut a: todo.App, s: str) needs { std.sys.Fs } {
+priv fn send_text(mut a: todo.App, s: str) needs { sql.Db } {
     for c in s.chars() {
         let _ = send(mut a, c)
     }
     let _ = send(mut a, terminal.KEY_ENTER)
 }
 
-/// An app opened on a file holding "a" and "b", ids 1 and 2.
-priv fn opened() -> todo.App needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let l = todo.List.new()
-    let _ = l.add("a")
-    let _ = l.add("b")
-    todo.save(l, "/t.json")?
-    todo.App.new(todo.load("/t.json")?, "/t.json")
+/// An app opened on a database holding "a" and "b", ids 1 and 2.
+priv fn opened() -> todo.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error, todo.BadLegacy } {
+    let _ = todo.prepare("/none.json")?
+    elsewhere(.Add { text: "a" })?
+    elsewhere(.Add { text: "b" })?
+    todo.App.new(todo.load()?, "/t.db")
 }
 
 /// What the CLI would do while the view is open.
-priv fn elsewhere(edit: todo.Edit) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let l = todo.load("/t.json")?
-    assert l.apply(edit)
-    todo.save(l, "/t.json")?
+priv fn elsewhere(edit: todo.Edit) needs { sql.Db } fails { sql.Error } {
+    assert todo.apply_edit(edit)?.changed
 }
 
-/// The stored tasks, a `*` after the done ones; the screen must agree with the file.
-priv fn stored(a: todo.App) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let l = todo.load("/t.json")?
+/// The stored tasks, a `*` after the done ones; the screen must agree with the database.
+priv fn stored(a: todo.App) -> str needs { sql.Db } fails { sql.Error } {
+    let l = todo.load()?
     assert a.list == l
     let out = ""
     for t in l.tasks {
@@ -286,12 +283,30 @@ priv fn stored(a: todo.App) -> str needs { std.sys.Fs } fails { std.sys.IoError,
     out
 }
 
+/// Makes every read of the list fail, and with it every edit; `show_tasks` undoes it.
+priv fn hide_tasks() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("ALTER TABLE tasks RENAME TO hidden")?
+}
+
+priv fn show_tasks() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("ALTER TABLE hidden RENAME TO tasks")?
+}
+
+/// Makes every write fail while reads still work; `allow_writes` undoes it.
+priv fn refuse_writes() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TRIGGER refuse BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT, 'refused'); END")?
+}
+
+priv fn allow_writes() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("DROP TRIGGER refuse")?
+}
+
 priv fn selected_text(a: todo.App) -> str {
     if a.selected() is .Some(i) { a.list.tasks[i].text.clone() } else { "" }
 }
 
 test "toggle keeps an outside change and the cursor's task" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let a = opened()?
         let _ = send(mut a, 'j')
         elsewhere(.Add { text: "cli" })?
@@ -302,7 +317,7 @@ test "toggle keeps an outside change and the cursor's task" {
 }
 
 test "add keeps an outside change and selects the new task" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let a = opened()?
         elsewhere(.Add { text: "cli" })?
         let _ = send(mut a, 'a')
@@ -314,7 +329,7 @@ test "add keeps an outside change and selects the new task" {
 }
 
 test "rename keeps an outside change" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let a = opened()?
         let _ = send(mut a, 'e')
         elsewhere(.SetDone { id: 1, done: true })?
@@ -325,17 +340,17 @@ test "rename keeps an outside change" {
 }
 
 test "submitting unchanged text does not overwrite an outside rename" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let a = opened()?
         let _ = send(mut a, 'e')
         elsewhere(.Rename { id: 1, text: "cli" })?
         let _ = send(mut a, terminal.KEY_ENTER)
-        assert todo.load("/t.json")?.tasks[0].text == "cli"
+        assert todo.load()?.tasks[0].text == "cli"
     }
 }
 
 test "reorder keeps an outside change" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let a = opened()?
         elsewhere(.Add { text: "cli" })?
         let _ = send(mut a, 'J')
@@ -345,7 +360,7 @@ test "reorder keeps an outside change" {
 }
 
 test "delete and undo keep outside changes, including to the deleted task" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let a = opened()?
         elsewhere(.Rename { id: 1, text: "renamed" })?
         elsewhere(.Add { text: "cli" })?
@@ -359,7 +374,7 @@ test "delete and undo keep outside changes, including to the deleted task" {
 }
 
 test "clear done keeps outside changes and counts what the file had" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let a = opened()?
         let _ = send(mut a, ' ')
         elsewhere(.SetDone { id: 2, done: true })?
@@ -371,12 +386,12 @@ test "clear done keeps outside changes and counts what the file had" {
 }
 
 test "toggle of a task deleted elsewhere does not bring it back" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let a = opened()?
         elsewhere(.Remove { id: 1 })?
-        let before = std.sys.Fs.read_text("/t.json")?
+        let before = todo.load()?
         let _ = send(mut a, ' ')
-        assert std.sys.Fs.read_text("/t.json")? == before
+        assert todo.load()? == before
         assert stored(a)? == "b;"
         assert a.status_error && a.status == "That task is gone; nothing saved"
         assert selected_text(a) == "b"
@@ -384,7 +399,7 @@ test "toggle of a task deleted elsewhere does not bring it back" {
 }
 
 test "delete of a task deleted elsewhere offers no undo" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let a = opened()?
         elsewhere(.Remove { id: 1 })?
         let _ = send(mut a, 'd')
@@ -394,62 +409,61 @@ test "delete of a task deleted elsewhere offers no undo" {
     }
 }
 
-test "a corrupt file is left alone and the screen does not show the edit" {
-    provide { std.sys.MemFs } {
+test "an unreadable database is left alone and the screen does not show the edit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let a = opened()?
-        std.sys.write_text("/t.json", "not json")?
+        hide_tasks()?
         let edits: Vec<u32> = [' ', 'd', 'J']
         for c in edits {
             let _ = send(mut a, c)
-            assert a.status_error && a.status.starts_with("Could not read /t.json: ")
+            assert a.status_error && a.status.starts_with("Could not read /t.db: ")
         }
         let _ = send(mut a, 'a')
         send_text(mut a, "mine")
         assert a.status_error
-        assert std.sys.Fs.read_text("/t.json")? == "not json"
         assert texts(a) == "a;b;" && !a.list.tasks[0].done
         assert selected_text(a) == "a"
         assert send(mut a, 'u') == todo.Step.Stay
+        show_tasks()?
+        assert todo.load()? == a.list
     }
 }
 
 test "an undo that cannot be saved can be tried again" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let a = opened()?
         let _ = send(mut a, 'd')
-        let good = std.sys.Fs.read_text("/t.json")?
-        std.sys.write_text("/t.json", "not json")?
+        refuse_writes()?
         let _ = send(mut a, 'u')
         assert a.status_error && texts(a) == "b;"
-        std.sys.write_text("/t.json", good)?
+        allow_writes()?
         let _ = send(mut a, 'u')
         assert stored(a)? == "a;b;"
     }
 }
 
 test "a failed save is reported and the screen does not show the edit" {
-    provide { std.sys.MemFs } {
-        let a = todo.App.new(todo.List.new(), "/no/such/dir/t.json")
-        let _ = send(mut a, 'a')
-        send_text(mut a, "mine")
-        assert a.status_error && a.status.starts_with("Could not save /no/such/dir/t.json: ")
-        assert a.list.tasks.is_empty()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let a = opened()?
+        refuse_writes()?
+        let _ = send(mut a, ' ')
+        assert a.status_error && a.status.starts_with("Could not save /t.db: ")
+        assert stored(a)? == "a;b;"
     }
 }
 
 test "a failed add keeps the typed text so Enter can try again" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let a = opened()?
-        let good = std.sys.Fs.read_text("/t.json")?
-        std.sys.write_text("/t.json", "not json")?
+        refuse_writes()?
         let _ = send(mut a, 'a')
         send_text(mut a, "mine")
         assert a.status_error && a.mode == todo.Mode.Adding && a.input.text() == "mine"
         assert texts(a) == "a;b;"
         let app = tui.TestApp.new<todo.Msg>(120, 10)
         let _ = app.draw { mut v => a.draw(mut v) }
-        assert app.contains("new › mine") && app.contains("Could not read /t.json")
-        std.sys.write_text("/t.json", good)?
+        assert app.contains("new › mine") && app.contains("Could not save /t.db")
+        allow_writes()?
         let _ = send(mut a, terminal.KEY_ENTER)
         assert a.mode == todo.Mode.Browse && !a.status_error
         assert stored(a)? == "a;b;mine;"
@@ -457,28 +471,27 @@ test "a failed add keeps the typed text so Enter can try again" {
 }
 
 test "a failed rename keeps the typed text so Enter can try again" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let a = opened()?
-        let good = std.sys.Fs.read_text("/t.json")?
-        std.sys.write_text("/t.json", "not json")?
+        hide_tasks()?
         let _ = send(mut a, 'e')
         send_text(mut a, "2")
         assert a.status_error && a.mode == todo.Mode.Editing { id: 1 } && a.input.text() == "a2"
         assert texts(a) == "a;b;"
-        std.sys.write_text("/t.json", good)?
+        show_tasks()?
         let _ = send(mut a, terminal.KEY_ENTER)
         assert a.mode == todo.Mode.Browse && stored(a)? == "a2;b;"
     }
 }
 
 test "submitting unchanged text says so and keeps a rename made elsewhere" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let a = opened()?
         elsewhere(.Rename { id: 1, text: "theirs" })?
         let _ = send(mut a, 'e')
         assert send(mut a, terminal.KEY_ENTER) == todo.Step.Stay
         assert a.status == "No change" && !a.status_error
-        let l = todo.load("/t.json")?
+        let l = todo.load()?
         assert l.tasks[0].text == "theirs"
     }
 }

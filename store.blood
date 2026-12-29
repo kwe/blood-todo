@@ -1,93 +1,191 @@
-/// Where the list lives on disk, and reading and writing it there.
+/// Where the list lives, and reading and changing it there. Every change is one SQLite write
+/// transaction, which also locks out the other processes that share the database.
 namespace todo
 
-/// The data file: `$TODO_FILE` if set, else `~/.todos.json`, else `todos.json` here.
-pub fn data_path() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("TODO_FILE") is .Some(p) && !p.is_empty() { return p }
+/// How long a window edit waits for another process to finish writing.
+priv const EDIT_BUSY_MS: u64 = 2000
+/// The window re-reads every second on its UI thread, so a read gives up at once and tries later.
+priv const READ_BUSY_MS: u64 = 50
+
+/// The database: `$TODO_DB` if set, else `~/.todos.db`, else `todos.db` here.
+pub fn db_path() -> str needs { std.sys.Env } {
+    path_from("TODO_DB", ".todos.db", "todos.db")
+}
+
+/// The JSON file a new database imports: `$TODO_FILE` if set, else `~/.todos.json`, else
+/// `todos.json` here.
+pub fn legacy_path() -> str needs { std.sys.Env } {
+    path_from("TODO_FILE", ".todos.json", "todos.json")
+}
+
+priv fn path_from(var: str, in_home: str, here: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(var) is .Some(p) && !p.is_empty() { return p }
     if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
-        return std.path.join(home, ".todos.json")
+        return std.path.join(home, in_home)
     }
-    "todos.json"
+    here.clone()
 }
 
-/// The list stored at `path`. A missing file is an empty list; an unreadable or corrupt
-/// file fails, so a later save never overwrites it with an empty list.
-pub fn load(path: str) -> List needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    if !std.sys.Fs.exists(path)? { return List.new() }
-    let text = std.sys.Fs.read_text(path)?
-    std.json.decode<List>(text)?
+/// The stored list, read as one snapshot.
+pub fn load() -> List needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(sql.TxMode.ReadOnly, |mut tx: sql.Tx| -> List {
+        provide { sql.InTx(tx.id()) } { read_list()? }
+    })?
 }
 
-/// Writes `l` to `path`, replacing the old file in one rename.
-pub fn save(l: List, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text = std.json.encode_pretty(l)
-    text.push("\n")
-    std.sys.Fs.write_atomic(path, text)?
+/// Loads the list, lets `body` change it, and stores it if it changed, all in one write
+/// transaction. If `body` fails, nothing is stored.
+@inline
+pub fn update<R, E>(body: |mut List| -> R from { body } fails E) -> R needs { sql.Db } fails { sql.Error, E } {
+    // Not `sql.tx_write`: the compiler refuses a failing `body` called from inside its block.
+    let tx = sql.Db.begin(sql.TxMode.Immediate)?
+    let committed = false
+    defer { if !committed { let _ = (try sql.Db.rollback(tx)).ok() } }
+    let l = provide { sql.InTx(tx) } { read_list()? }
+    let before = l.clone()
+    let out = body(mut l)?
+    if l != before { provide { sql.InTx(tx) } { write_list(l)? } }
+    sql.Db.commit(tx)?
+    committed = true
+    out
 }
 
-test "data_path prefers TODO_FILE, then HOME" {
+/// What one `Edit` did to the stored list.
+pub struct Applied {
+    pub before: List
+    pub list: List
+    pub changed: bool
+}
+
+/// Applies `edit` to the stored list.
+pub fn apply_edit(edit: Edit) -> Applied needs { sql.Db } fails { sql.Error } {
+    update<Applied, sql.Error>(|mut l: List| -> Applied {
+        let before = l.clone()
+        let changed = l.apply(edit.clone())
+        Applied { before, list: l.clone(), changed }
+    })?
+}
+
+priv fn read_list() -> List needs { sql.Db } fails { sql.Error } {
+    let tasks = sql"SELECT id, text, done FROM tasks ORDER BY pos".query_as<Task>()?
+    let next_id = sql"SELECT next_id FROM meta".scalar<u64>()?
+    List { next_id, tasks }
+}
+
+/// Replaces the stored list with `l`. Call inside a write transaction.
+fn write_list(l: List) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM tasks".exec()?
+    for i in 0..l.tasks.len() {
+        let t = l.tasks[i]
+        let _ = sql"INSERT INTO tasks(id, text, done, pos) VALUES(${t.id}, ${t.text}, ${t.done}, $i)".exec()?
+    }
+    let _ = sql"UPDATE meta SET next_id = ${l.next_id}".exec()?
+}
+
+/// `e` in words that follow the database's path in a message.
+pub fn why(e: sql.Error) -> str {
+    match e {
+        .Internal => "it is not a SQLite database, or it is damaged or the disk is full",
+        .Connection => "it cannot be opened (check the path and its permissions)",
+        .Busy => "another todo is using it; try again",
+        .Timeout => "another todo is using it; try again",
+        .UniqueViolation => "two tasks have the same id",
+        .NotFound => "its tables are not the ones todo expects",
+        .Syntax { .. } => "its tables are not the ones todo expects",
+        other => "$other",
+    }
+}
+
+/// Why the window could not get at the list. `why` follows `path` in a message.
+pub struct Trouble {
+    pub path: str
+    pub why: str
+    /// Another process holds the database, so trying again is likely to work.
+    pub busy: bool
+}
+
+priv fn trouble(path: str, e: sql.Error) -> Trouble {
+    Trouble { path: path.clone(), why: why(e), busy: e == sql.Error.Busy }
+}
+
+/// Sets up the database at `path` ahead of the window's first read and returns how many tasks it
+/// imported. A failure is left for that read, which shows it in the window.
+pub fn prepare_at(path: str, legacy: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        check_legacy(path, legacy)?
+        provide { sql.sqlite.Open(path, busy_ms: EDIT_BUSY_MS) } { prepare(legacy)? }
+    } catch {
+        BadLegacy { .. } => .None,
+        _ => .None,
+    }
+}
+
+/// The list in the database at `path`, opened just for this call. The window uses this and
+/// `edit_at`, so that it can open while the database cannot and recover once it can.
+pub fn load_at(path: str, legacy: str) -> Result<List, Trouble> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        try {
+            check_legacy(path, legacy)?
+            provide { sql.sqlite.Open(path, busy_ms: READ_BUSY_MS) } {
+                let _ = prepare(legacy)?
+                .Ok(load()?)
+            }
+        } catch {
+            BadLegacy { path: from, why } => .Err(Trouble { path: from, why, busy: false }),
+            _ => ?,
+        }
+    } catch {
+        e => .Err(trouble(path, e)),
+    }
+}
+
+/// `apply_edit` on the database at `path`, opened just for this call.
+pub fn edit_at(path: str, legacy: str, edit: Edit) -> Result<Applied, Trouble> needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        try {
+            check_legacy(path, legacy)?
+            provide { sql.sqlite.Open(path, busy_ms: EDIT_BUSY_MS) } {
+                let _ = prepare(legacy)?
+                .Ok(apply_edit(edit)?)
+            }
+        } catch {
+            BadLegacy { path: from, why } => .Err(Trouble { path: from, why, busy: false }),
+            _ => ?,
+        }
+    } catch {
+        e => .Err(trouble(path, e)),
+    }
+}
+
+test "the paths come from the environment, then HOME" {
     provide { std.sys.Env.Test } {
-        assert data_path() == "todos.json"
+        assert db_path() == "todos.db" && legacy_path() == "todos.json"
         std.sys.Env.Test.set("HOME", "/home/ana")
-        assert data_path() == "/home/ana/.todos.json"
+        assert db_path() == "/home/ana/.todos.db" && legacy_path() == "/home/ana/.todos.json"
+        std.sys.Env.Test.set("TODO_DB", "/tmp/t.db")
         std.sys.Env.Test.set("TODO_FILE", "/tmp/t.json")
-        assert data_path() == "/tmp/t.json"
+        assert db_path() == "/tmp/t.db" && legacy_path() == "/tmp/t.json"
     }
 }
 
-test "a missing file loads as an empty list" {
-    provide { std.sys.MemFs } {
-        assert load("/todos.json")? == List.new()
-    }
-}
-
-test "save then load gives the same list" {
-    provide { std.sys.MemFs } {
-        let l = List.new()
-        let a = l.add("milk")
-        let _ = l.add("eggs")
-        l.mark(a, true)?
-        save(l, "/todos.json")?
-        assert load("/todos.json")? == l
-    }
-}
-
-test "a corrupt file fails instead of loading empty" {
-    provide { std.sys.MemFs } {
-        std.sys.write_text("/todos.json", "not json")?
-        let refused = try { let _ = load("/todos.json")?; false } catch { std.json.Bad { .. } => true, _ => ? }
-        assert refused
-        assert std.sys.Fs.read_text("/todos.json")? == "not json"
-    }
-}
-
-/// The list at `path`, or why it could not be read, worded to follow the path in a message.
-pub fn load_or_why(path: str) -> Result<List, str> needs { std.sys.Fs } {
-    try {
-        .Ok(load(path)?)
-    } catch {
-        std.json.Bad { at, expected, .. } => .Err("it is not a todo file (at byte $at, expected $expected)"),
-        std.Malformed { .. } => .Err("it is not valid UTF-8"),
-        std.sys.IoError { kind, .. } => .Err("${kind.message()}"),
-    }
-}
-
-/// The list at `path`, or `.None` after telling the user on stderr why it could not be read.
-pub fn open_list(path: str) -> Option<List> needs { std.sys.Fs, std.sys.Stdio } {
-    try {
-        .Some(load(path)?)
-    } catch {
-        std.json.Bad { at, expected, .. } => {
-            std.sys.Stdio.eprintln("todo: $path is not a todo file (at byte $at, expected $expected); fix or move it")
-            .None
+test "a stored list keeps its order, its done flags and its next id across opens" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let written = List { next_id: 9 }
+        provide { sql.sqlite.Open("/t.db", .{}) } {
+            let _ = prepare("/none.json")?
+            // FULL, so a power cut cannot lose a task already reported as added.
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+            for text in ["a", "b", "c'; --"] { let _ = apply_edit(.Add { text: text.clone() })? }
+            let _ = apply_edit(.Swap { a: 1, b: 3 })?
+            let _ = apply_edit(.SetDone { id: 2, done: true })?
+            let _ = apply_edit(.Remove { id: 1 })?
+            let _ = apply_edit(.Add { text: "d" })?
+            written = load()?
         }
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("todo: $path is not valid UTF-8; fix or move it")
-            .None
-        }
-        std.sys.IoError { kind, path: failed } => {
-            std.sys.Stdio.eprintln("todo: $failed: ${kind.message()}")
-            .None
+        provide { sql.sqlite.Open("/t.db", .{}) } {
+            assert load()? == written
+            assert written.render(true) == "  3 [ ] c'; --\n  2 [x] b\n  4 [ ] d\n\n2 open tasks, 1 done\n"
+            assert written.next_id == 5
         }
     }
 }

@@ -1,19 +1,22 @@
-/// The desktop window (`todo gui`). The data file is the source of truth: the CLI, the terminal
+/// The desktop window (`todo gui`). The database is the source of truth: the CLI, the terminal
 /// view and the server can change it while the window is open, so every edit is applied to a
-/// fresh load, never to the list on screen.
+/// fresh load, never to the list on screen. The window opens the database anew for each read and
+/// edit, so it shows even when the database cannot be read, and recovers when it can.
 namespace todo
 
 /// The window's size in points.
 pub const GUI_WIDTH: f32 = 420.0
 pub const GUI_HEIGHT: f32 = 560.0
 
-/// What the window shows: the list as last read from `path`, and the text being typed.
+/// What the window shows: the list as last read from the database at `path`, and the text being
+/// typed. A database that does not exist yet imports the JSON file at `legacy`.
 pub struct GuiState {
     list: List
     path: str
+    legacy: str
     draft: str = ""
     show_done: bool = true
-    /// Why the file last failed to read. A good read clears it.
+    /// Why the list last failed to read. A good read clears it.
     read_error: Option<str> = .None
     /// Why the last save failed. Only a good save clears it, so a refresh cannot hide it.
     write_error: Option<str> = .None
@@ -34,37 +37,36 @@ pub enum GuiMsg {
     Focus,
 }
 
-/// Loads the file, applies `edit`, saves, and shows the result. Returns whether the file now
-/// reflects the edit; on failure `s.read_error` or `s.write_error` says why and the file is left as it was.
-priv fn gui_commit(mut s: GuiState, edit: Edit) -> bool needs { std.sys.Fs } {
-    if !gui_reload(mut s) { return false }
-    let next = s.list.clone()
-    if !next.apply(edit) {
-        return true
-    }
-    try {
-        save(next, s.path)?
-        s.list = next
-        s.write_error = .None
-        true
-    } catch {
-        std.sys.IoError { kind, path } => {
-            s.write_error = .Some("Couldn't save $path: ${kind.message()}")
+/// Applies `edit` to the stored list and shows the result. Returns whether the database now
+/// reflects the edit; on failure `s.read_error` or `s.write_error` says why and nothing changed.
+priv fn gui_commit(mut s: GuiState, edit: Edit) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    match edit_at(s.path, s.legacy, edit) {
+        .Ok(done) => {
+            s.list = done.list.clone()
+            s.read_error = .None
+            if done.changed { s.write_error = .None }
+            true
+        }
+        .Err(t) => {
+            // An unreadable database is a read error; only a readable one "couldn't save".
+            if gui_reload(mut s) { s.write_error = .Some("Couldn't save ${t.path}: ${t.why}") }
             false
         }
     }
 }
 
-/// Reads the file again. The draft is left alone.
-priv fn gui_reload(mut s: GuiState) -> bool needs { std.sys.Fs } {
-    match load_or_why(s.path) {
+/// Reads the list again and returns whether it could be read. The draft is left alone. A database
+/// that is busy leaves the screen as it was, for the next tick to try.
+priv fn gui_reload(mut s: GuiState) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    match load_at(s.path, s.legacy) {
         .Ok(list) => {
             s.list = list
             s.read_error = .None
             true
         }
-        .Err(why) => {
-            s.read_error = .Some("Couldn't read ${s.path}: $why")
+        .Err(t) => {
+            if t.busy { return true }
+            s.read_error = .Some("Couldn't read ${t.path}: ${t.why}")
             false
         }
     }
@@ -76,7 +78,7 @@ pub fn gui_field_id() -> ui.Id {
 }
 
 /// The only place the window's state changes.
-pub fn gui_on(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.Fs } {
+pub fn gui_on(mut s: GuiState, move msg: GuiMsg, mut cmds: ui.Cmds<GuiMsg>) needs { std.sys.Fs, std.sys.Clock } {
     match move msg {
         .Draft { text } => s.draft = text,
         .Add => {
@@ -178,15 +180,17 @@ priv fn gui_row(mut v: ui.View<GuiMsg>, task: Task) {
     }
 }
 
-/// Opens the window on the list at `path` and runs it until it closes. Exits 2, saying why on
-/// stderr, if the system will not open the window (it does not say why; over SSH there is no desktop). An unreadable file opens the window with the error showing (an app opened
-/// from Finder has no stderr), and every edit refuses until the file reads again.
-pub fn run_gui(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
-    let state = GuiState { list: List.new(), path: path.clone() }
+/// Opens the window on the list in the database at `path` and runs it until it closes. Exits 2,
+/// saying why on stderr, if the system will not open the window (it does not say why; over SSH
+/// there is no desktop). An unreadable database opens the window with the error showing (an app
+/// opened from Finder has no stderr), and every edit refuses until it reads again.
+pub fn run_gui(path: str, legacy: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost } {
+    let state = GuiState { list: List.new(), path: path.clone(), legacy: legacy.clone() }
+    if prepare_at(path, legacy) is .Some(n) { announce_import(n, legacy) }
     let _ = gui_reload(mut state)
     let r = ui.app.Runner.open<ui.app.Main, GuiMsg>()
     defer r.close()
-    // `ui.app.run` has no timers, so this runs the loop itself to re-read the file.
+    // `ui.app.run` has no timers, so this runs the loop itself to re-read the database.
     while r.next(
         mut state,
         { s, mut sh =>
