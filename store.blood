@@ -109,14 +109,18 @@ priv fn trouble(path: str, e: sql.Error) -> Trouble {
 }
 
 /// Sets up the database at `path` ahead of the window's first read and returns how many tasks it
-/// imported. A failure is left for that read, which shows it in the window.
-pub fn prepare_at(path: str, legacy: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+/// imported, or why it could not. The window's first read meets the same failure and shows it.
+pub fn prepare_at(path: str, legacy: str) -> Result<Option<u64>, Trouble> needs { std.sys.Fs, std.sys.Clock } {
     try {
-        check_legacy(path, legacy)?
-        provide { sql.sqlite.Open(path, busy_ms: EDIT_BUSY_MS) } { prepare(legacy)? }
+        try {
+            check_legacy(path, legacy)?
+            provide { sql.sqlite.Open(path, busy_ms: EDIT_BUSY_MS) } { .Ok(prepare(legacy)?) }
+        } catch {
+            BadLegacy { path: from, why } => .Err(Trouble { path: from, why, busy: false }),
+            _ => ?,
+        }
     } catch {
-        BadLegacy { .. } => .None,
-        _ => .None,
+        e => .Err(trouble(path, e)),
     }
 }
 

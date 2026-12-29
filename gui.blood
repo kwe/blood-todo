@@ -186,7 +186,8 @@ priv fn gui_row(mut v: ui.View<GuiMsg>, task: Task) {
 /// opened from Finder has no stderr), and every edit refuses until it reads again.
 pub fn run_gui(path: str, legacy: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost } {
     let state = GuiState { list: List.new(), path: path.clone(), legacy: legacy.clone() }
-    if prepare_at(path, legacy) is .Some(n) { announce_import(n, legacy) }
+    // A failure here is shown by the first read below, in the window.
+    if prepare_at(path, legacy) is .Ok(.Some(n)) { announce_import(n, legacy) }
     let _ = gui_reload(mut state)
     let r = ui.app.Runner.open<ui.app.Main, GuiMsg>()
     defer r.close()
