@@ -1,0 +1,142 @@
+/// Setting up a database: the schema, and the one-time import of the JSON file the app used to
+/// keep its list in. This is the only code that still reads that format.
+namespace todo
+
+priv const SCHEMA: str = "CREATE TABLE tasks(id INTEGER PRIMARY KEY, text TEXT NOT NULL, done INTEGER NOT NULL, pos INTEGER NOT NULL); CREATE TABLE meta(id INTEGER PRIMARY KEY CHECK (id = 1), next_id INTEGER NOT NULL); INSERT INTO meta(id, next_id) VALUES(1, 1)"
+
+/// Tells the user, on stderr, about a first-run import of `n` tasks from `legacy`.
+fn announce_import(n: u64, legacy: str) needs { std.sys.Stdio } {
+    let noun = if n == 1 { "task" } else { "tasks" }
+    std.sys.Stdio.eprintln("todo: imported $n $noun from $legacy")
+}
+
+/// The old JSON file exists but cannot be imported. `why` follows the path in a message.
+pub struct BadLegacy {
+    pub path: str
+    pub why: str
+}
+
+priv fn migrations() -> Vec<sql.Migration> {
+    [sql.Migration { version: 1, name: "tasks", up: SCHEMA }]
+}
+
+/// Readies the open database. A new one gets the schema and, in the same transaction, the tasks
+/// in the JSON file at `legacy`, if there is one; the count of those is returned. A database that
+/// already has the schema is left alone without taking the write lock. The JSON file is only
+/// ever read.
+pub fn prepare(legacy: str) -> Option<u64> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error, BadLegacy } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    if has_schema()? { return .None }
+    sql.tx_write(|mut tx: sql.Tx| -> Option<u64> {
+        provide { sql.InTx(tx.id()) } { create_and_import(legacy)? }
+    })?
+}
+
+/// Fails on a broken JSON file before the database at `db` is created, so that a first run that
+/// cannot import leaves nothing behind. `prepare` reads the file again under the write lock.
+pub fn check_legacy(db: str, legacy: str) needs { std.sys.Fs } fails { BadLegacy } {
+    let exists = try { std.sys.Fs.exists(db)? } catch { std.sys.IoError { .. } => true }
+    if !exists { let _ = read_legacy(legacy)? }
+}
+
+priv fn has_schema() -> bool needs { sql.Db } fails { sql.Error } {
+    let tables = sql"SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'".scalar<i64>()?
+    if tables == 0 { return false }
+    sql"SELECT count(*) FROM schema_migrations WHERE version = 1".scalar<i64>()? == 1
+}
+
+/// Runs inside the write transaction. Another process may have set the database up while this one
+/// waited for the lock; then `sql.migrate` applies nothing and there is no import.
+priv fn create_and_import(legacy: str) -> Option<u64> needs { sql.Db, std.sys.Fs } fails { sql.Error, BadLegacy } {
+    if sql.migrate(migrations())? == 0 { return .None }
+    let .Some(list) = read_legacy(legacy)? else { return .None }
+    // A hand-edited file can have a `next_id` that is already taken, which every add would trip on.
+    for t in list.tasks { list.next_id = std.num.max(list.next_id, t.id + 1) }
+    write_list(list)?
+    .Some(list.tasks.len())
+}
+
+/// The list in the JSON file at `path`, or `.None` if there is no such file.
+priv fn read_legacy(path: str) -> Option<List> needs { std.sys.Fs } fails { BadLegacy } {
+    try {
+        if !std.sys.Fs.exists(path)? { return .None }
+        let text = std.sys.Fs.read_text(path)?
+        .Some(std.json.decode<List>(text)?)
+    } catch {
+        std.json.Bad { at, expected, .. } => fail BadLegacy { path: path.clone(), why: "it is not a todo file (at byte $at, expected $expected)" },
+        std.Malformed { .. } => fail BadLegacy { path: path.clone(), why: "it is not valid UTF-8" },
+        std.sys.IoError { kind, .. } => fail BadLegacy { path: path.clone(), why: "${kind.message()}" },
+    }
+}
+
+priv const OLD: str = "{\"next_id\":4,\"tasks\":[{\"id\":3,\"text\":\"milk\",\"done\":true},{\"id\":1,\"text\":\"eggs\",\"done\":false}]}"
+
+test "a new database imports the JSON file once and never writes to it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/old.json", OLD)?
+        provide { sql.sqlite.Open("/t.db", .{}) } {
+            assert prepare("/old.json")? == .Some(2)
+            assert load()?.render(true) == "  3 [x] milk\n  1 [ ] eggs\n\n1 open task, 1 done\n"
+            assert load()?.next_id == 4
+            assert prepare("/old.json")? == .None
+        }
+        assert std.sys.Fs.read_text("/old.json")? == OLD
+        // Emptying the list does not bring the old tasks back.
+        provide { sql.sqlite.Open("/t.db", .{}) } {
+            let _ = apply_edit(.Remove { id: 3 })?
+            let _ = apply_edit(.Remove { id: 1 })?
+        }
+        provide { sql.sqlite.Open("/t.db", .{}) } {
+            assert prepare("/old.json")? == .None
+            assert load()?.tasks.is_empty()
+        }
+    }
+}
+
+test "a database made without a JSON file does not import one that appears later" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { sql.sqlite.Open("/t.db", .{}) } { assert prepare("/old.json")? == .None }
+        std.sys.write_text("/old.json", OLD)?
+        provide { sql.sqlite.Open("/t.db", .{}) } {
+            assert prepare("/old.json")? == .None
+            assert load()? == List.new()
+        }
+    }
+}
+
+test "a next_id that is already taken is moved past the imported ids" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.write_text("/old.json", "{\"next_id\":1,\"tasks\":[{\"id\":7,\"text\":\"a\",\"done\":false}]}")?
+        assert prepare("/old.json")? == .Some(1)
+        assert apply_edit(.Add { text: "b" })?.list.tasks[1].id == 8
+    }
+}
+
+test "a corrupt JSON file is refused before a database is made" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/old.json", "not json")?
+        let refused = try { check_legacy("/t.db", "/old.json")?; "" } catch { BadLegacy { path, .. } => path }
+        assert refused == "/old.json"
+        assert !std.sys.Fs.exists("/t.db")?
+        assert std.sys.Fs.read_text("/old.json")? == "not json"
+    }
+}
+
+test "a failed import leaves the database without a schema, so the next run imports" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.write_text("/old.json", "not json")?
+        let refused = try { let _ = prepare("/old.json")?; false } catch { BadLegacy { .. } => true, _ => ? }
+        assert refused
+        assert sql"SELECT count(*) FROM sqlite_master WHERE type = 'table'".scalar<i64>()? == 0
+        std.sys.write_text("/old.json", OLD)?
+        assert prepare("/old.json")? == .Some(2)
+    }
+}
+
+test "two tasks with one id are refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        std.sys.write_text("/old.json", "{\"next_id\":2,\"tasks\":[{\"id\":1,\"text\":\"a\",\"done\":false},{\"id\":1,\"text\":\"b\",\"done\":false}]}")?
+        let why = try { let _ = prepare("/old.json")?; "" } catch { sql.Error.UniqueViolation => "unique", _ => ? }
+        assert why == "unique"
+    }
+}

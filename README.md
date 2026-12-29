@@ -2,7 +2,7 @@
 
 [![test](https://github.com/kwe/blood-todo/actions/workflows/test.yml/badge.svg)](https://github.com/kwe/blood-todo/actions/workflows/test.yml)
 
-A small todo list written in [Blood](https://github.com/anomalyco/blood), with five ways in that share one data file:
+A small todo list written in [Blood](https://github.com/anomalyco/blood), with five ways in that share one SQLite database:
 
 - **CLI:** `todo add buy milk`, `todo done 1`, `todo list -a`
 - **Full-screen terminal view:** plain `todo` in a terminal (or `todo ui`)
@@ -43,7 +43,7 @@ Task ids never change, so deleting a task doesn't renumber the rest.
 
 ## Desktop app
 
-`todo gui` opens a window for adding, checking off and deleting tasks. It re-reads the data file every second, so changes made by the CLI, the full-screen view or the server show up while it is open.
+`todo gui` opens a window for adding, checking off and deleting tasks. It re-reads the database every second, so changes made by the CLI, the full-screen view or the server show up while it is open.
 
 To get a double-clickable app:
 
@@ -52,7 +52,7 @@ scripts/make-app.sh        # builds build/Todo.app
 open build/Todo.app
 ```
 
-`scripts/make-app.sh` runs only on macOS. The app is unsigned, so it is for this Mac; another Mac will refuse to open a copy until you allow it in System Settings. The app uses `~/.todos.json`, because apps opened from Finder don't see your shell's `$TODO_FILE`.
+`scripts/make-app.sh` runs only on macOS. The app is unsigned, so it is for this Mac; another Mac will refuse to open a copy until you allow it in System Settings. The app uses `~/.todos.db`, because apps opened from Finder don't see your shell's `$TODO_DB`.
 
 ## Full-screen view keys
 
@@ -78,18 +78,27 @@ open build/Todo.app
 | `DELETE /todos/{id}` | Deletes a task | `204` |
 | `POST /todos/clear-done` | Deletes every done task | `200` `{"removed": N}` |
 
-Empty text or a body that isn't the expected JSON gets `422`; an unreadable data file gets `500` and is left alone.
+Empty text or a body that isn't the expected JSON gets `422`; a database that cannot be read or written gets `500`.
 
 ## Data
 
-Tasks are stored as JSON in `$TODO_FILE`, or `~/.todos.json` when that isn't set. Saves replace the file in one rename, and a file that isn't a valid todo list is reported, never overwritten.
+Tasks are stored in a SQLite database: `$TODO_DB`, or `~/.todos.db` when that isn't set (`todos.db` in the current directory when there is no `$HOME`). Each change is one write transaction, so two programs changing the list at once don't lose each other's edits. A file that isn't a database is reported and left as it was.
+
+While a `todo` program has the database open, SQLite keeps two more files next to it, `todos.db-wal` and `todos.db-shm` (named after the database). The last program to close removes them. Don't delete or separate them while they exist, because the `-wal` file can hold changes that aren't in the database file yet. The same applies to copying: copy the database when no `todo` is running.
+
+### Upgrading from the JSON file
+
+Earlier versions kept the list in `$TODO_FILE`, or `~/.todos.json`. The first run that creates a database imports that file, and says so on stderr. The file is never changed or deleted, and it is never imported again, even if you empty the list. If it can't be read, nothing is created until you fix or move it.
+
+`$TODO_FILE` now only names the file to import. If you used it to keep separate lists, set `$TODO_DB` as well, once per list.
 
 ## Layout
 
 | File | Holds |
 |---|---|
 | `list.blood` | Tasks and the operations on them |
-| `store.blood` | Where the file lives, loading and saving |
+| `store.blood` | Where the database lives, reading and changing the list |
+| `import.blood` | The schema and the one-time JSON import |
 | `main.blood` | The command line |
 | `view.blood` | The full-screen view |
 | `gui.blood` | The desktop window |

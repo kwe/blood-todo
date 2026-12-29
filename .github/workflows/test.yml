@@ -55,6 +55,7 @@ jobs:
 
       - name: Smoke-test the binary
         env:
+          TODO_DB: ${{ runner.temp }}/todos.db
           TODO_FILE: ${{ runner.temp }}/todos.json
         run: |
           ./bin/todo add "ship it"

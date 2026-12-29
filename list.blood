@@ -2,7 +2,7 @@
 namespace todo
 
 /// One task. `id` never changes, so removing a task does not renumber the others.
-@derive(std.Json, Eq, Show)
+@derive(std.Json, sql.Row, Eq, Show)
 pub struct Task {
     pub id: u64
     pub text: str
@@ -17,7 +17,7 @@ pub struct List {
 }
 
 /// One change to the list, naming tasks by id. The terminal view and the desktop window apply it
-/// to a fresh load of the file, so changes made elsewhere survive.
+/// to a fresh load of the stored list, so changes made elsewhere survive.
 pub enum Edit {
     Add { text: str },
     /// Carries the wanted state, so a task already changed elsewhere is not flipped back.
@@ -130,7 +130,7 @@ pub fn List.apply(mut l: List, edit: Edit) -> bool {
             } else {
                 try { l.tasks.insert(at, task.clone())? } catch { NotFound { .. } => return false }
             }
-            // The file may have been recreated since the task was removed.
+            // The database may have been recreated since the task was removed.
             l.next_id = std.num.max(l.next_id, task.id + 1)
             true
         }

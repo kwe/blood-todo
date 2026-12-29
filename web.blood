@@ -123,7 +123,7 @@ priv const PAGE_JS: str = r##"'use strict';
   const reasons = {
     404: 'That task no longer exists.',
     422: 'A task needs some text.',
-    500: 'The server could not read or save the todo file.',
+    500: 'The server could not read or save the todo database.',
   };
 
   function showError(text) {
