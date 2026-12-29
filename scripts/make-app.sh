@@ -7,7 +7,9 @@ if [ "$(uname -s)" != Darwin ]; then
     echo "make-app.sh: Todo.app is a macOS app; on other systems run bin/todo gui" >&2
     exit 1
 fi
-version=$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood | head -n 1)
+# Only the package's own field, four spaces in; a dep's version sits deeper or inside `Dep { }`.
+version=$(sed -n 's/^    version: "\([^"]*\)"$/\1/p' package.blood)
+[ "$(printf '%s\n' "$version" | wc -l)" -le 1 ] || { echo "make-app.sh: more than one version in package.blood" >&2; exit 1; }
 [ -n "$version" ] || { echo "make-app.sh: no version in package.blood" >&2; exit 1; }
 
 command -v blood >/dev/null || PATH="$HOME/.blood/bin:$PATH"

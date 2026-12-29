@@ -179,7 +179,7 @@ priv fn gui_row(mut v: ui.View<GuiMsg>, task: Task) {
 }
 
 /// Opens the window on the list at `path` and runs it until it closes. Exits 2, saying why on
-/// stderr, if the window cannot be opened (no desktop session, as over SSH). An unreadable file opens the window with the error showing (an app opened
+/// stderr, if the system will not open the window (it does not say why; over SSH there is no desktop). An unreadable file opens the window with the error showing (an app opened
 /// from Finder has no stderr), and every edit refuses until the file reads again.
 pub fn run_gui(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
     let state = GuiState { list: List.new(), path: path.clone() }
@@ -200,6 +200,6 @@ pub fn run_gui(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost
         if r.open_error_count() > 0 { break }
     }
     if r.open_error_count() == 0 { return 0 }
-    std.sys.Stdio.eprintln("todo gui: couldn't open a window; it needs a desktop session")
+    std.sys.Stdio.eprintln("todo gui: the system would not open a window (a desktop session is needed; SSH has none)")
     2
 }
