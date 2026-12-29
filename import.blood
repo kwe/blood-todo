@@ -10,8 +10,12 @@ fn announce_import(n: u64, legacy: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("todo: imported $n $noun from $legacy")
 }
 
-/// The old JSON file exists but cannot be imported. `why` follows the path in a message.
-pub struct BadLegacy {
+/// The largest id taken from the JSON file: the largest whole number the web page's JavaScript
+/// holds exactly, and far enough below SQLite's limit that adding tasks never reaches it.
+priv const MAX_ID: u64 = 9_007_199_254_740_991
+
+/// The database is not opened, or not set up. `why` follows `path` in a message.
+pub struct Refused {
     pub path: str
     pub why: str
 }
@@ -24,7 +28,7 @@ priv fn migrations() -> Vec<sql.Migration> {
 /// in the JSON file at `legacy`, if there is one; the count of those is returned. A database that
 /// already has the schema is left alone without taking the write lock. The JSON file is only
 /// ever read.
-pub fn prepare(legacy: str) -> Option<u64> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error, BadLegacy } {
+pub fn prepare(legacy: str) -> Option<u64> needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { sql.Error, Refused } {
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
     if has_schema()? { return .None }
     sql.tx_write(|mut tx: sql.Tx| -> Option<u64> {
@@ -32,11 +36,21 @@ pub fn prepare(legacy: str) -> Option<u64> needs { sql.Db, sql.sqlite.Sqlite, st
     })?
 }
 
-/// Fails on a broken JSON file before the database at `db` is created, so that a first run that
-/// cannot import leaves nothing behind. `prepare` reads the file again under the write lock.
-pub fn check_legacy(db: str, legacy: str) needs { std.sys.Fs } fails { BadLegacy } {
-    let exists = try { std.sys.Fs.exists(db)? } catch { std.sys.IoError { .. } => true }
-    if !exists { let _ = read_legacy(legacy)? }
+/// What has to hold before the database at `db` is opened: its folder exists, since opening would
+/// create it, and a first run can import the JSON file, since opening would create the database.
+/// `prepare` reads the file again under the write lock.
+pub fn check_before_open(db: str, legacy: str) needs { std.sys.Fs } fails { Refused } {
+    if std.path.parent_view_in(std.path.host_flavor(), db) is .Some(folder) {
+        if !folder.is_empty() && !there(folder.clone()) {
+            fail Refused { path: db.clone(), why: "the folder $folder does not exist" }
+        }
+    }
+    if !there(db) { let _ = read_legacy(legacy)? }
+}
+
+/// Whether something is at `path`. One that cannot be looked at counts, so that opening it says why.
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
 }
 
 priv fn has_schema() -> bool needs { sql.Db } fails { sql.Error } {
@@ -47,7 +61,7 @@ priv fn has_schema() -> bool needs { sql.Db } fails { sql.Error } {
 
 /// Runs inside the write transaction. Another process may have set the database up while this one
 /// waited for the lock; then `sql.migrate` applies nothing and there is no import.
-priv fn create_and_import(legacy: str) -> Option<u64> needs { sql.Db, std.sys.Fs } fails { sql.Error, BadLegacy } {
+priv fn create_and_import(legacy: str) -> Option<u64> needs { sql.Db, std.sys.Fs } fails { sql.Error, Refused } {
     if sql.migrate(migrations())? == 0 { return .None }
     let .Some(list) = read_legacy(legacy)? else { return .None }
     // A hand-edited file can have a `next_id` that is already taken, which every add would trip on.
@@ -57,16 +71,31 @@ priv fn create_and_import(legacy: str) -> Option<u64> needs { sql.Db, std.sys.Fs
 }
 
 /// The list in the JSON file at `path`, or `.None` if there is no such file.
-priv fn read_legacy(path: str) -> Option<List> needs { std.sys.Fs } fails { BadLegacy } {
-    try {
+priv fn read_legacy(path: str) -> Option<List> needs { std.sys.Fs } fails { Refused } {
+    let why = try {
         if !std.sys.Fs.exists(path)? { return .None }
-        let text = std.sys.Fs.read_text(path)?
-        .Some(std.json.decode<List>(text)?)
+        let list = std.json.decode<List>(std.sys.Fs.read_text(path)?)?
+        let .Some(flaw) = flaw_in(list) else { return .Some(list) }
+        flaw
     } catch {
-        std.json.Bad { at, expected, .. } => fail BadLegacy { path: path.clone(), why: "it is not a todo file (at byte $at, expected $expected)" },
-        std.Malformed { .. } => fail BadLegacy { path: path.clone(), why: "it is not valid UTF-8" },
-        std.sys.IoError { kind, .. } => fail BadLegacy { path: path.clone(), why: "${kind.message()}" },
+        std.json.Bad { at, expected, .. } => "it is not a todo file (at byte $at, expected $expected)",
+        std.Malformed { .. } => "it is not valid UTF-8",
+        std.sys.IoError { kind, .. } => "${kind.message()}",
     }
+    fail Refused { path: path.clone(), why: "$why; fix or move it" }
+}
+
+/// Why `list`, read from JSON, cannot be stored, or `.None` if it can.
+priv fn flaw_in(list: List) -> Option<str> {
+    if list.next_id > MAX_ID { return .Some("its next_id is larger than $MAX_ID") }
+    let ids: Vec<u64> = []
+    for t in list.tasks { ids.push(t.id) }
+    ids.sort()
+    for i in 0..ids.len() {
+        if ids[i] > MAX_ID { return .Some("the task id ${ids[i]} is larger than $MAX_ID") }
+        if i > 0 && ids[i] == ids[i - 1] { return .Some("two tasks have the id ${ids[i]}") }
+    }
+    .None
 }
 
 priv const OLD: str = "{\"next_id\":4,\"tasks\":[{\"id\":3,\"text\":\"milk\",\"done\":true},{\"id\":1,\"text\":\"eggs\",\"done\":false}]}"
@@ -115,7 +144,7 @@ test "a next_id that is already taken is moved past the imported ids" {
 test "a corrupt JSON file is refused before a database is made" {
     provide { std.sys.MemFs } {
         std.sys.write_text("/old.json", "not json")?
-        let refused = try { check_legacy("/t.db", "/old.json")?; "" } catch { BadLegacy { path, .. } => path }
+        let refused = try { check_before_open("/t.db", "/old.json")?; "" } catch { Refused { path, .. } => path }
         assert refused == "/old.json"
         assert !std.sys.Fs.exists("/t.db")?
         assert std.sys.Fs.read_text("/old.json")? == "not json"
@@ -125,7 +154,7 @@ test "a corrupt JSON file is refused before a database is made" {
 test "a failed import leaves the database without a schema, so the next run imports" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
         std.sys.write_text("/old.json", "not json")?
-        let refused = try { let _ = prepare("/old.json")?; false } catch { BadLegacy { .. } => true, _ => ? }
+        let refused = try { let _ = prepare("/old.json")?; false } catch { Refused { .. } => true, _ => ? }
         assert refused
         assert sql"SELECT count(*) FROM sqlite_master WHERE type = 'table'".scalar<i64>()? == 0
         std.sys.write_text("/old.json", OLD)?
@@ -133,10 +162,42 @@ test "a failed import leaves the database without a schema, so the next run impo
     }
 }
 
-test "two tasks with one id are refused" {
+/// Imports `json` into a new database, or returns why it was refused.
+priv fn refusal(json: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("/old.json", json)?
+    try { check_before_open("/t.db", "/old.json")?; "" } catch { Refused { path, why } => "$path: $why" }
+}
+
+test "a JSON file whose ids cannot be stored is refused before a database is made" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let task = "{\"id\":1,\"text\":\"a\",\"done\":false}"
+        assert refusal("{\"next_id\":2,\"tasks\":[$task,$task]}")? == "/old.json: two tasks have the id 1; fix or move it"
+        for id in ["9007199254740992", "9223372036854775807", "18446744073709551615"] {
+            assert refusal("{\"next_id\":1,\"tasks\":[{\"id\":$id,\"text\":\"a\",\"done\":false}]}")?
+                == "/old.json: the task id $id is larger than 9007199254740991; fix or move it"
+            assert refusal("{\"next_id\":$id,\"tasks\":[]}")?
+                == "/old.json: its next_id is larger than 9007199254740991; fix or move it"
+        }
+        assert !std.sys.Fs.exists("/t.db")?
+    }
+}
+
+test "the largest id taken still leaves room to add" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        std.sys.write_text("/old.json", "{\"next_id\":2,\"tasks\":[{\"id\":1,\"text\":\"a\",\"done\":false},{\"id\":1,\"text\":\"b\",\"done\":false}]}")?
-        let why = try { let _ = prepare("/old.json")?; "" } catch { sql.Error.UniqueViolation => "unique", _ => ? }
-        assert why == "unique"
+        std.sys.write_text("/old.json", "{\"next_id\":1,\"tasks\":[{\"id\":9007199254740991,\"text\":\"a\",\"done\":false}]}")?
+        assert prepare("/old.json")? == .Some(1)
+        assert apply_edit(.Add { text: "b" })?.list.tasks[1].id == 9007199254740992
+        assert apply_edit(.Add { text: "c" })?.list.tasks[2].id == 9007199254740993
+    }
+}
+
+test "a database path in a folder that does not exist is refused" {
+    provide { std.sys.MemFs } {
+        let why = try { check_before_open("/no/such/t.db", "/old.json")?; "" } catch { Refused { why, .. } => why }
+        assert why == "the folder /no/such does not exist"
+        assert !std.sys.Fs.exists("/no")?
+        // Neither a path at the root nor a bare file name has a folder to miss.
+        check_before_open("/t.db", "/old.json")?
+        check_before_open("t.db", "/old.json")?
     }
 }

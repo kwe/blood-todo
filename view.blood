@@ -64,6 +64,8 @@ pub struct App {
     pub status: str = ""
     pub status_error: bool = false
     pub undo: Option<Removed> = .None
+    /// The database file behind `list`, checked around each save.
+    pub pin: Option<Pin> = .None
     pending: Option<Pending> = .None
 }
 
@@ -310,12 +312,29 @@ priv fn typing_key(mut a: App, code: u32, mods: u8, editing: Option<u64>) -> Ste
     }
 }
 
+/// `text` cut into lines at most `width` columns wide, breaking between words where it can.
+priv fn wrap(text: str, width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let _: () = loop (start: u64 = 0) {
+        if start >= text.len() { break }
+        let at = ui.tokens.wrap_break(text, start, text.len(), width)
+        lines.push(text[start..at.end].clone())
+        continue(at.next)
+    }
+    lines
+}
+
 /// Describes the screen: a title with counts, the rows, and a footer that shows the text being
-/// typed, the last message, or the keys.
+/// typed, the last message, or the keys. An error takes as many rows as it needs to be read whole.
 pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
     let th = v.theme()
     let h = v.height().to_u64()
-    a.page = if h > LIST_TOP + FOOTER_ROWS { h - LIST_TOP - FOOTER_ROWS } else { 1 }
+    let width = std.num.max(v.width().to_u64(), 3) - 2
+    let error: Vec<str> = if a.status_error { wrap(terminal.sanitize(a.status), width) } else { [] }
+    // In `Browse` the error replaces the key hints; while typing it goes above the text.
+    let extra = if a.mode is .Browse { std.num.max(error.len(), 1) - 1 } else { error.len() }
+    let footer = FOOTER_ROWS + extra
+    a.page = if h > LIST_TOP + footer { h - LIST_TOP - footer } else { 1 }
     settle(mut a)
     let rows = a.visible()
     let open = a.list.open_count()
@@ -352,10 +371,12 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
             }
         }
         v.divider(.{ foreground: th.border })
+        for line in error { v.text_untrusted(" $line", .{ width: .Fill, foreground: th.danger.foreground }) }
         if a.mode is .Browse {
-            if !a.status.is_empty() {
-                let ink = if a.status_error { th.danger.foreground } else { th.ok.foreground }
-                v.text_untrusted(" ${a.status}", .{ width: .Fill, foreground: ink })
+            if !error.is_empty() {
+                // Shown above.
+            } else if !a.status.is_empty() {
+                v.text_untrusted(" ${a.status}", .{ width: .Fill, foreground: th.ok.foreground })
             } else {
                 v.rich(.{ width: .Fill }) { mut v =>
                     hint(mut v, th, "a", "add")
@@ -380,11 +401,7 @@ pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
                 v.span(if next > at { text[at..next] } else { " " }, .{ reverse: true })
                 v.span(text[next..], .{ foreground: th.text.foreground })
                 if text.is_empty() { v.span(" what needs doing?", .{ foreground: th.faint.foreground }) }
-                if a.status_error && !a.status.is_empty() {
-                    v.span("   ${terminal.sanitize(a.status)}", .{ foreground: th.danger.foreground })
-                } else {
-                    v.span("   enter saves · esc cancels", .{ foreground: th.faint.foreground })
-                }
+                v.span("   enter saves · esc cancels", .{ foreground: th.faint.foreground })
             }
         }
     }
@@ -450,8 +467,12 @@ priv fn retype(mut a: App, mode: Mode, text: str) {
 
 /// Replays the queued edit on the stored list and shows the result, so changes made elsewhere are
 /// kept and appear on screen.
-priv fn commit(mut a: App) needs { sql.Db } {
+priv fn commit(mut a: App) needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     let .Some(p) = std.mem.take(mut a.pending) else { return }
+    if moved(a) {
+        give_up(mut a, p, "Not saved: $MOVED")
+        return
+    }
     let keep = selected_id(a)
     let done = match try apply_edit(p.edit) {
         .Ok(done) => done,
@@ -460,6 +481,11 @@ priv fn commit(mut a: App) needs { sql.Db } {
             give_up(mut a, p, "Could not $verb ${a.path}: ${why(e)}")
             return
         }
+    }
+    // The file may have gone while the edit was on its way into it.
+    if moved(a) {
+        give_up(mut a, p, "Not saved: $MOVED")
+        return
     }
     // Undo must bring back the task as it was stored, not as the screen showed it.
     if p.edit is .Remove { id } {
@@ -472,14 +498,18 @@ priv fn commit(mut a: App) needs { sql.Db } {
     show(mut a, done.list.clone(), keep)
 }
 
+priv fn moved(a: App) -> bool needs { std.sys.Fs } {
+    if a.pin is .Some(p) { !p.holds() } else { false }
+}
+
 /// One event through the loop: `on_event`, then the database.
-pub fn App.handle(mut a: App, ev: terminal.Event, raw: [u8]) -> Step needs { sql.Db } {
+pub fn App.handle(mut a: App, ev: terminal.Event, raw: [u8]) -> Step needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     let step = a.on_event(ev, raw)
     if step is .Save { commit(mut a) }
     step
 }
 
-priv fn step(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action needs { sql.Db } {
+priv fn step(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action needs { sql.Db, std.sys.Fs, std.sys.Clock } {
     match a.handle(ev, raw) {
         .Quit => .Quit,
         _ => .Redraw,
@@ -488,7 +518,7 @@ priv fn step(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action needs { sq
 
 /// Opens the full-screen view on the list in the open database at `path`; exits 1 when there is
 /// no terminal or the list cannot be read.
-pub fn run_ui(path: str) -> u8 needs { sql.Db, std.sys.Env, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+pub fn run_ui(path: str) -> u8 needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
         std.sys.Stdio.eprintln("todo ui: needs a terminal (try todo list instead)")
         return 1
@@ -507,6 +537,7 @@ pub fn run_ui(path: str) -> u8 needs { sql.Db, std.sys.Env, std.sys.Stdio, std.o
     let inbox = std.sync.Channel.new<Msg>(16)
     defer std.sync.Channel.release(inbox)
     let app = App.new(move list, path)
+    app.pin = pin(path)
     let status = tui.run(
         mut rt, mut app, config, wake, inbox,
         { mut a, mut v => a.draw(mut v) },

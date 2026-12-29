@@ -1,0 +1,28 @@
+/// Which file a long-running `todo` has open. SQLite keeps writing to a file after it is deleted or
+/// replaced, so the full-screen view and the server check the path around every edit, and report
+/// an edit as saved only if the file they opened is still there.
+namespace todo
+
+/// Said after "Not saved: " and on its own by the server.
+pub const MOVED: str = "the database was moved or deleted; restart todo"
+
+/// The file that was at `path` when it was opened. Its inode cannot be handed to another file
+/// while this process holds it open.
+@derive(Eq, Show)
+pub struct Pin {
+    pub path: str
+    pub inode: u64
+}
+
+/// The file at `path` now, or `.None` if there is none to look at.
+pub fn pin(path: str) -> Option<Pin> needs { std.sys.Fs } {
+    try {
+        let found = std.sys.Fs.stat(path)?
+        .Some(Pin { path: path.clone(), inode: found.inode })
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Whether the pinned file is still the one at its path.
+pub fn Pin.holds(p: Pin) -> bool needs { std.sys.Fs } {
+    pin(p.path) == .Some(p.clone())
+}

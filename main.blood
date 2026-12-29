@@ -1,7 +1,8 @@
 /// The `todo` command line: parse a subcommand, apply it to the stored list, report the result.
 namespace todo
 
-/// A small todo list for the terminal. Tasks are kept in $TODO_DB (default ~/.todos.db).
+/// A small todo list for the terminal. Tasks are kept in $TODO_DB (default ~/.todos.db,
+/// or next to $TODO_FILE when only that is set).
 @derive(cli.Command)
 @cli.Command(name: "todo", version: "0.4.0")
 pub enum Cmd {
@@ -51,7 +52,7 @@ pub fn parse_args(args: Vec<str>) -> Cmd fails { cli.Usage } {
 
 /// Applies `cmd` to the stored list and returns what to print. Nothing is stored when any id is
 /// unknown.
-pub fn run(move cmd: Cmd) -> str needs { sql.Db } fails { sql.Error, NoSuchTask, cli.Usage } {
+pub fn run(move cmd: Cmd) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, NoSuchTask, cli.Usage } {
     match cmd {
         Cmd.List { all } => load()?.render(all),
         Cmd.Add { words } => {
@@ -93,7 +94,7 @@ pub fn run(move cmd: Cmd) -> str needs { sql.Db } fails { sql.Error, NoSuchTask,
 }
 
 /// Marks every task in `ids`, or none if one is unknown.
-priv fn set_done(ids: Vec<u64>, done: bool, verb: str) -> str needs { sql.Db } fails { sql.Error, NoSuchTask } {
+priv fn set_done(ids: Vec<u64>, done: bool, verb: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, NoSuchTask } {
     update<str, NoSuchTask>(|mut l: List| -> str {
         let out = ""
         for id in ids {
@@ -141,7 +142,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     } catch { u => return cli.report(u) }
     try {
         try {
-            check_legacy(path, legacy)?
+            check_before_open(path, legacy)?
             provide { sql.sqlite.Open(path, .{}) } {
                 if prepare(legacy)? is .Some(n) { announce_import(n, legacy) }
                 if ui_wanted {
@@ -153,8 +154,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
                 }
             }
         } catch {
-            BadLegacy { path: from, why } => {
-                std.sys.Stdio.eprintln("todo: $from: $why; fix or move it")
+            Refused { path: from, why } => {
+                std.sys.Stdio.eprintln("todo: $from: $why")
                 1
             }
             _ => ?,
@@ -169,7 +170,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
 
 /// Runs one command against the open database at `path`: exits 0 on success, 1 on a database or
 /// task error, 2 on a usage error.
-pub fn cli_main(move cmd: Cmd, path: str) -> u8 needs { sql.Db, std.sys.Stdio } {
+pub fn cli_main(move cmd: Cmd, path: str) -> u8 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     try {
         try {
             std.sys.Stdio.write_out(run(cmd)?)?
@@ -276,7 +277,7 @@ test "main refuses a file that is not a database and leaves it alone" {
         std.sys.Env.Test.push_arg("add")
         std.sys.Env.Test.push_arg("x")
         assert main() == 1
-        assert std.sys.Stdio.Capture.stderr_text()? == "todo: /m.db: it is not a SQLite database, or it is damaged or the disk is full\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "todo: /m.db: ${why(sql.Error.Internal)}\n"
         assert std.sys.Fs.read_text("/m.db")? == "not json"
     }
 }
@@ -302,6 +303,20 @@ test "a corrupt JSON file stops the first run before a database is made" {
         assert main() == 1
         assert std.sys.Stdio.Capture.stderr_text()?.starts_with("todo: /old.json: it is not a todo file")
         assert !std.sys.Fs.exists("/m.db")?
+    }
+}
+
+test "with only HOME set, the list is kept there" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Fs.create_dir("/home")?
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Env.Test.push_arg("add")
+        std.sys.Env.Test.push_arg("x")
+        assert main() == 0
+        std.sys.Env.Test.clear_args()
+        assert main() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Added 1: x\n  1 [ ] x\n\n1 open task, 0 done\n"
+        assert std.sys.Fs.exists("/home/.todos.db")?
     }
 }
 

@@ -165,3 +165,20 @@ test "a Host must end at its port" {
     assert !todo.local_request_ok(.Some("127.0.0.1:8080:1"), .None)
     assert !todo.local_request_ok(.Some("localhost:1234567"), .None)
 }
+
+test "the server stops answering once its database file is gone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        provide { sql.sqlite.Open("/t.db", .{}) } {
+            let _ = todo.prepare("/none.json")?
+            let .Some(file) = todo.pin("/t.db") else { assert false; return }
+            provide { todo.Todos.Stored, todo.Todos.Http.App, todo.Todos.SameFile(file) } {
+                let json = "Content-Type: application/json\r\n"
+                assert http.call(.Post, "/todos", json, r#"{"text": "kept"}"#).status == 201
+                std.sys.Fs.remove("/t.db")?
+                let refused = http.call(.Post, "/todos", json, r#"{"text": "lost"}"#)
+                assert refused.status == 503 && body_of(refused) == "${todo.MOVED}\n"
+                assert http.call(.Get, "/todos").status == 503
+            }
+        }
+    }
+}
