@@ -1,6 +1,8 @@
 /// `todo ui`: the full-screen list. `App` holds the state, `App.on_event` turns one terminal
 /// event into a `Step`, and `App.draw` describes the screen; both are pure, so the tests drive
-/// them headless. `run_ui` is the thin loop over `tui.run` that saves after every change.
+/// them headless. `run_ui` is the thin loop over `tui.run`. The CLI, the server and the window can
+/// change the file while the view is open, so the list on screen is never written back: each
+/// `Edit` is replayed on a fresh load (see `App.handle`).
 namespace todo
 
 /// What the bottom line is doing.
@@ -17,7 +19,7 @@ pub enum Mode {
 @derive(Copy, Eq, Show)
 pub enum Step {
     Stay,
-    /// The list changed: write it to disk.
+    /// The list changed: replay the queued edit on the file.
     Save,
     Quit,
 }
@@ -34,10 +36,18 @@ pub struct Removed {
     pub task: Task
 }
 
+/// An edit made to `a.list` that still has to reach the file, and the screen as it was before.
+struct Pending {
+    edit: Edit
+    before: List
+    selected: Option<u64>
+}
+
 /// Rows above the list: the title and a rule.
 pub const LIST_TOP: u64 = 2
 /// Rows below the list: a rule and the footer.
 priv const FOOTER_ROWS: u64 = 2
+priv const GONE: str = "That task is gone; nothing saved"
 
 pub struct App {
     pub list: List
@@ -54,6 +64,7 @@ pub struct App {
     pub status: str = ""
     pub status_error: bool = false
     pub undo: Option<Removed> = .None
+    pending: Option<Pending> = .None
 }
 
 /// A view of `list`, which is stored at `path`.
@@ -119,6 +130,23 @@ priv fn short(s: str, max: u64) -> str {
     if s.len() <= max { return s.clone() }
     let cut = s.floor_char_boundary(max)
     "${s[0..cut]}…"
+}
+
+priv fn selected_id(a: App) -> Option<u64> {
+    if a.selected() is .Some(i) { .Some(a.list.tasks[i].id) } else { .None }
+}
+
+/// Applies `edit` to the list on screen and queues it for the file. `.Stay` if it changes nothing.
+priv fn change(mut a: App, move edit: Edit) -> Step {
+    let before = a.list.clone()
+    let selected = selected_id(a)
+    if !a.list.apply(edit) { return .Stay }
+    a.pending = .Some(Pending { edit, before, selected })
+    .Save
+}
+
+priv fn cleared(n: u64) -> str {
+    if n == 0 { "No done tasks to clear" } else if n == 1 { "Cleared 1 done task" } else { "Cleared $n done tasks" }
 }
 
 /// One event's effect. Keys: arrows or `j`/`k` move, `space`/`enter`/`x` toggles done, `a` adds,
@@ -187,31 +215,34 @@ priv fn browse_key(mut a: App, ev: terminal.Event, code: u32, mods: u8) -> Step 
     }
     if ev.types('u') { return undo_delete(mut a) }
     if ev.types('c') {
-        let n = a.list.clear_done()
+        let before = a.list.tasks.len()
+        let step = change(mut a, .ClearDone)
         settle(mut a)
-        if n == 0 { say(mut a, "No done tasks to clear"); return .Stay }
-        a.undo = .None
-        say(mut a, if n == 1 { "Cleared 1 done task" } else { "Cleared $n done tasks" })
-        return .Save
+        say(mut a, cleared(before - a.list.tasks.len()))
+        if step is .Save { a.undo = .None }
+        return step
     }
     // Everything below acts on the selected task.
     let .Some(i) = a.selected() else { return .Stay }
+    let id = a.list.tasks[i].id
     if code == terminal.KEY_ENTER || ev.types(' ') || ev.types('x') {
-        a.list.tasks[i].done = !a.list.tasks[i].done
+        let done = !a.list.tasks[i].done
+        let step = change(mut a, .SetDone { id, done })
         settle(mut a)
-        return .Save
+        return step
     }
     if ev.types('e') {
         a.input.set_text(a.list.tasks[i].text.clone())
-        a.mode = .Editing { id: a.list.tasks[i].id }
+        a.mode = .Editing { id }
         return .Stay
     }
     if ev.types('d') || code == terminal.KEY_DELETE || code == terminal.KEY_BACKSPACE {
-        let task = a.list.tasks.remove(i) ?? Task { id: 0, text: "" }
+        let task = a.list.tasks[i].clone()
+        let step = change(mut a, .Remove { id })
         say(mut a, "Deleted “${short(task.text, 40)}” · u brings it back")
         a.undo = .Some(Removed { at: i, task })
         settle(mut a)
-        return .Save
+        return step
     }
     if ev.types('K') || ev.types('J') {
         let rows = a.visible()
@@ -219,9 +250,9 @@ priv fn browse_key(mut a: App, ev: terminal.Event, code: u32, mods: u8) -> Step 
         if up && a.cursor == 0 { return .Stay }
         if !up && a.cursor + 1 >= rows.len() { return .Stay }
         let other = if up { rows[a.cursor - 1] } else { rows[a.cursor + 1] }
-        a.list.tasks.swap(i, other)
+        let step = change(mut a, .Swap { a: id, b: a.list.tasks[other].id })
         select_task(mut a, other)
-        return .Save
+        return step
     }
     .Stay
 }
@@ -232,16 +263,12 @@ priv fn undo_delete(mut a: App) -> Step {
         say(mut a, "Nothing to bring back")
         return .Stay
     }
-    let at = if r.at > a.list.tasks.len() { a.list.tasks.len() } else { r.at }
+    let id = r.task.id
     let text = short(r.task.text, 40)
-    if at == a.list.tasks.len() {
-        a.list.tasks.push(r.task)
-    } else {
-        try { a.list.tasks.insert(at, r.task)? } catch { NotFound { .. } => { complain(mut a, "Could not bring it back"); return .Stay } }
-    }
-    select_task(mut a, at)
+    let step = change(mut a, .Restore { at: r.at, task: r.task.clone() })
+    if a.list.index_of(id) is .Some(i) { select_task(mut a, i) }
     say(mut a, "Brought back “$text”")
-    .Save
+    step
 }
 
 /// A key while typing a new task (`editing` is `.None`) or new text for task `editing`.
@@ -261,23 +288,20 @@ priv fn typing_key(mut a: App, code: u32, mods: u8, editing: Option<u64>) -> Ste
             }
             match editing {
                 .None => {
-                    let _ = a.list.add(text)
+                    let step = change(mut a, .Add { text: text.clone() })
                     select_task(mut a, a.list.tasks.len() - 1)
                     say(mut a, "Added “${short(text, 40)}”")
+                    step
                 }
                 .Some(id) => {
-                    try {
-                        a.list.rename(id, text)?
-                        say(mut a, "Saved “${short(text, 40)}”")
-                    } catch {
-                        NoSuchTask { .. } => {
-                            complain(mut a, "That task is gone; nothing saved")
-                            return .Stay
-                        }
+                    if a.list.index_of(id) is .None {
+                        complain(mut a, GONE)
+                        return .Stay
                     }
+                    say(mut a, "Saved “${short(text, 40)}”")
+                    change(mut a, .Rename { id, text: text.clone() })
                 }
             }
-            .Save
         }
         _ => .Stay,
     }
@@ -373,24 +397,89 @@ priv fn next_boundary(s: str, at: u64) -> u64 {
     }
 }
 
-/// Saves the list, or puts why it could not be saved in the footer.
-priv fn persist(mut a: App) needs { std.sys.Fs } {
-    try {
-        save(a.list, a.path)?
-    } catch {
-        std.sys.IoError { kind, path } => complain(mut a, "Could not save $path: ${kind.message()}"),
+/// Whether `edit` names a task that `l` no longer has.
+priv fn names_missing(l: List, edit: Edit) -> bool {
+    match edit {
+        .SetDone { id, .. } => l.index_of(id) is .None,
+        .Rename { id, .. } => l.index_of(id) is .None,
+        .Remove { id } => l.index_of(id) is .None,
+        .Swap { a, b } => l.index_of(a) is .None || l.index_of(b) is .None,
+        .Add { .. } => false,
+        .Restore { .. } => false,
+        .ClearDone => false,
     }
 }
 
-/// One event through the loop: apply it, save if the list changed, redraw.
-priv fn step(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action needs { std.sys.Fs } {
-    match a.on_event(ev, raw) {
-        .Quit => .Quit,
-        .Save => {
-            persist(mut a)
-            .Redraw
+/// Puts `list` on screen with the cursor on task `keep`, or on the nearest row if it is gone.
+priv fn show(mut a: App, move list: List, keep: Option<u64>) {
+    a.list = list
+    if keep is .Some(id) && a.list.index_of(id) is .Some(i) { select_task(mut a, i) } else { settle(mut a) }
+}
+
+/// Puts the screen back to how it was before an edit that did not reach the file, and says why.
+priv fn give_up(mut a: App, move p: Pending, why: str) {
+    let Pending { edit, before, selected } = p
+    // The task is still in the file after a failed delete, and still gone after a failed undo.
+    match edit {
+        .Remove { .. } => a.undo = .None,
+        .Restore { at, task } => a.undo = .Some(Removed { at, task: task.clone() }),
+        _ => {}
+    }
+    show(mut a, before, selected)
+    complain(mut a, why)
+}
+
+/// Replays the queued edit on a fresh load of the file, saves it if that changed anything, and
+/// shows the result, so changes made elsewhere are kept and appear on screen.
+priv fn commit(mut a: App) needs { std.sys.Fs } {
+    let .Some(p) = std.mem.take(mut a.pending) else { return }
+    let keep = selected_id(a)
+    let list = match load_or_why(a.path) {
+        .Ok(list) => list,
+        .Err(why) => {
+            give_up(mut a, p, "Could not read ${a.path}: $why")
+            return
         }
-        .Stay => .Redraw,
+    }
+    // Undo must bring back the task as the file had it, not as the screen showed it.
+    let removed: Option<Removed> = if p.edit is .Remove { id } && list.index_of(id) is .Some(at) {
+        .Some(Removed { at, task: list.tasks[at].clone() })
+    } else {
+        .None
+    }
+    let before = list.tasks.len()
+    let changed = list.apply(p.edit)
+    if changed {
+        let failure = try {
+            save(list, a.path)?
+            ""
+        } catch {
+            std.sys.IoError { kind, .. } => "${kind.message()}",
+        }
+        if !failure.is_empty() {
+            give_up(mut a, p, "Could not save ${a.path}: $failure")
+            return
+        }
+    }
+    if p.edit is .Remove { .. } { a.undo = removed }
+    if p.edit is .ClearDone { say(mut a, cleared(before - list.tasks.len())) }
+    if !changed && names_missing(list, p.edit) { complain(mut a, GONE) }
+    // The file may give a new task another id than the screen did.
+    let keep: Option<u64> = if changed && p.edit is .Add { .. } { .Some(list.tasks[list.tasks.len() - 1].id) } else { keep }
+    show(mut a, list, keep)
+}
+
+/// One event through the loop: `on_event`, then the file.
+pub fn App.handle(mut a: App, ev: terminal.Event, raw: [u8]) -> Step needs { std.sys.Fs } {
+    let step = a.on_event(ev, raw)
+    if step is .Save { commit(mut a) }
+    step
+}
+
+priv fn step(mut a: App, ev: terminal.Event, raw: [u8]) -> tui.Action needs { std.sys.Fs } {
+    match a.handle(ev, raw) {
+        .Quit => .Quit,
+        _ => .Redraw,
     }
 }
 
