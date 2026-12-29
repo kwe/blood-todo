@@ -306,6 +306,20 @@ test "a corrupt JSON file stops the first run before a database is made" {
     }
 }
 
+test "with only HOME set, the list is kept there" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        std.sys.Fs.create_dir("/home")?
+        std.sys.Env.Test.set("HOME", "/home")
+        std.sys.Env.Test.push_arg("add")
+        std.sys.Env.Test.push_arg("x")
+        assert main() == 0
+        std.sys.Env.Test.clear_args()
+        assert main() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Added 1: x\n  1 [ ] x\n\n1 open task, 0 done\n"
+        assert std.sys.Fs.exists("/home/.todos.db")?
+    }
+}
+
 test "help does not create a database" {
     provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
         std.sys.Env.Test.set("TODO_DB", "/m.db")
