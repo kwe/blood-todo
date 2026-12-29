@@ -1,0 +1,63 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep in step with the tag package.lock pins (blood pkg update).
+  BLOOD_VERSION: "0.0.25"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache the Blood store
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+
+      # The ui package (todo gui) wants Clang 19+; the runner's default clang is 18.
+      - name: Install Clang 19
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang-19
+          mkdir -p "$RUNNER_TEMP/clang-bin"
+          ln -sf /usr/bin/clang-19 "$RUNNER_TEMP/clang-bin/clang"
+          echo "$RUNNER_TEMP/clang-bin" >> "$GITHUB_PATH"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          clang --version | head -n 1
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - run: blood --version
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood build -o bin/todo
+
+      - name: Smoke-test the binary
+        env:
+          TODO_FILE: ${{ runner.temp }}/todos.json
+        run: |
+          ./bin/todo add "ship it"
+          ./bin/todo list | grep -q "ship it"
+          ./bin/todo done 1
+          ./bin/todo list -a | grep -q "ship it"

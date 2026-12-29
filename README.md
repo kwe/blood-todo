@@ -1,5 +1,7 @@
 # blood-todo
 
+[![test](https://github.com/kwe/blood-todo/actions/workflows/test.yml/badge.svg)](https://github.com/kwe/blood-todo/actions/workflows/test.yml)
+
 A small todo list written in [Blood](https://github.com/anomalyco/blood), with five ways in that share one data file:
 
 - **CLI:** `todo add buy milk`, `todo done 1`, `todo list -a`
