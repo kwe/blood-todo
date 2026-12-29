@@ -13,7 +13,7 @@ A small todo list written in [Blood](https://github.com/anomalyco/blood), with f
 
 ## Build
 
-You need Blood 0.0.25 (see its [install instructions](https://github.com/anomalyco/blood#get-started)) and Clang 16 or newer. On macOS the window needs Xcode Command Line Tools 16.3 or newer; for Linux see the [`ui` package requirements](https://github.com/anomalyco/blood/tree/main/pkg/ui#add-it-to-a-project).
+You need Blood 0.0.25 (see its [install instructions](https://github.com/anomalyco/blood#get-started)) and Clang 16 or newer. The binary includes the desktop window, so building it needs the [`ui` package requirements](https://github.com/anomalyco/blood/tree/main/pkg/ui#add-it-to-a-project) even if you only use the CLI: Xcode Command Line Tools 16.3 or newer on macOS, and the listed native libraries on Linux.
 
 ```sh
 blood test                 # run the tests
@@ -50,7 +50,7 @@ scripts/make-app.sh        # builds build/Todo.app
 open build/Todo.app
 ```
 
-The app uses `~/.todos.json`, because apps opened from Finder don't see your shell's `$TODO_FILE`.
+`scripts/make-app.sh` runs only on macOS. The app is unsigned, so it is for this Mac; another Mac will refuse to open a copy until you allow it in System Settings. The app uses `~/.todos.json`, because apps opened from Finder don't see your shell's `$TODO_FILE`.
 
 ## Full-screen view keys
 

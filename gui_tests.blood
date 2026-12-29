@@ -76,7 +76,7 @@ test "gui toggle of a task deleted elsewhere is quiet and does not bring it back
         todo.save(todo.List { next_id: 2 }, "/g.json")?
         let before = std.sys.Fs.read_text("/g.json")?
         send(mut s, .Toggle { id: 1, done: true })
-        assert s.error is .None
+        assert s.read_error is .None && s.write_error is .None
         assert s.list.tasks.is_empty()
         assert std.sys.Fs.read_text("/g.json")? == before
     }
@@ -100,15 +100,15 @@ test "gui leaves a corrupt file alone, keeps the draft, and recovers once it is 
         let s = gui_state()
         std.sys.write_text("/g.json", "not json")?
         type_and_add(mut s, "a")
-        assert s.error is .Some(.Read { .. })
+        assert s.read_error is .Some(_)
         assert s.draft == "a"
         send(mut s, .ClearDone)
         send(mut s, .Refresh)
-        assert s.error is .Some(.Read { .. })
+        assert s.read_error is .Some(_)
         assert std.sys.Fs.read_text("/g.json")? == "not json"
         todo.save(todo.List.new(), "/g.json")?
         send(mut s, .Refresh)
-        assert s.error is .None
+        assert s.read_error is .None && s.write_error is .None
     }
 }
 
@@ -173,9 +173,27 @@ test "gui reports a failed save and keeps the draft" {
     provide { std.sys.MemFs } {
         let s = todo.GuiState { list: todo.List.new(), path: "/no/such/dir/g.json" }
         type_and_add(mut s, "a")
-        assert s.error is .Some(.Write { .. })
+        assert s.write_error is .Some(_)
         assert s.draft == "a"
         send(mut s, .Refresh)
-        assert s.error is .Some(.Write { .. })
+        assert s.write_error is .Some(_)
+    }
+}
+
+test "gui keeps a failed save showing through later reads, good or bad" {
+    provide { std.sys.MemFs } {
+        let s = todo.GuiState { list: todo.List.new(), path: "/later/g.json" }
+        type_and_add(mut s, "a")
+        assert s.write_error is .Some(_)
+        std.sys.Fs.make_dir_all("/later")?
+        std.sys.write_text("/later/g.json", "not json")?
+        send(mut s, .Refresh)
+        assert s.read_error is .Some(_) && s.write_error is .Some(_)
+        todo.save(todo.List.new(), "/later/g.json")?
+        send(mut s, .Refresh)
+        assert s.read_error is .None && s.write_error is .Some(_)
+        send(mut s, .Add)
+        assert s.read_error is .None && s.write_error is .None
+        assert todo.load("/later/g.json")?.tasks[0].text == "a"
     }
 }
